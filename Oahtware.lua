@@ -16598,7 +16598,7 @@ BindInvisible = false,
 },
 SwitchDelay = v86[186],
 ReactionTime = v86[186],
-Mode = { Type = "Linear", Speed = 0.1 },
+Mode = { Type = "Linear", Speed = 0.1, Stickiness = 100 },
 }
 local fov = { Radius = 150 }
 local circle = {
@@ -24199,8 +24199,9 @@ end
 index2._Linear = function(I,W,N)local P= compute (I._getAimOrigin(),W,N*10);if P~=nil then I._move(P.X,P.Y);end;end
 index2._Ai = function(I,W,N,P)local a= compute2 (I._getAimOrigin(),W,N,P);if a~=nil then I._move(a.X,a.Y);end;end
 index2._Spring = function(l,I,W,N)local P=l._getAimOrigin();local a=l._spring:Compute(P,I,W,N);if a~=nil then l._move(a.X,a.Y);end;end
+index2._Smoothlock = function(l,I,W,N)local P=l._getAimOrigin();local a=I-P;if a.X~=a.X or a.Y~=a.Y then return;end;local e=(type(W)=="number" and W>0 and W<1)and W or 1/60;local c=math.max(0.01,tonumber(N)or 0.1)*60;local E=1-math.exp(-c*e);l._move(a.X*E,a.Y*E);end
 index2._SigmaMouse = function(l,I,W)local N=l._getAimOrigin();local P=l._sigma:Compute(N,I,W);if P~=nil then l._move(P.X,P.Y);end;end
-index2.Apply = function(l,I,W,N,P)if N.Type=="Lock"then l:_Lock(I);elseif N.Type=="Linear"then l:_Linear(I,N.Speed);elseif N.Type=="AI"then if P then l:_Ai(I,W,N.Speed);else l:_Linear(I,N.Speed);end;elseif N.Type=="Spring"then l:_Spring(I,W,N.Speed);elseif N.Type=="SigmaMouse"then l:_SigmaMouse(I,W);end;end
+index2.Apply = function(l,I,W,N,P)if N.Type=="Lock"then l:_Lock(I);elseif N.Type=="Linear"then l:_Linear(I,N.Speed);elseif N.Type=="AI"then if P then l:_Ai(I,W,N.Speed);else l:_Linear(I,N.Speed);end;elseif N.Type=="Spring"then l:_Spring(I,W,N.Speed);elseif N.Type=="Smoothlock"then l:_Smoothlock(I,W,N.Speed);elseif N.Type=="SigmaMouse"then l:_SigmaMouse(I,W);end;end
 return index2
 end
 tbl17.cf = function()
@@ -27993,7 +27994,7 @@ end
 index2.SetBind = function(arg, bind)
 arg._bind = bind
 end
-index2.Select = function(l,I)local W=l._selection;if not l._enabled then l._lockRequested=false;return W:SelectBest(I);end;if l._lockRequested then l._lockRequested=false;local N,P=W:SelectBest(I);l._locked=N;return N,P;end;local N=l._locked;if N~=nil and not l._isLockable(N)then l._locked=nil;N=nil;end;if N~=nil then local P=W:SelectTarget(N,I);if P~=nil then return N,P;end;end;if l._mode=="ToggleLock"then return W:SelectBest(I);elseif l._mode=="ManualOnly"then return nil,nil;else local N,P=W:SelectBest(I);if N~=nil then l._locked=N;end;return N,P;end;end
+index2.Select = function(l,I)local W=l._selection;if not(l._enabled or l._forceSticky)then l._lockRequested=false;return W:SelectBest(I);end;if l._lockRequested then l._lockRequested=false;local N,P=W:SelectBest(I);l._locked=N;return N,P;end;local N=l._locked;if N~=nil and not l._isLockable(N)then l._locked=nil;N=nil;end;if N~=nil then local P=W:SelectTarget(N,I);if P~=nil then return N,P;end;end;if l._mode=="ToggleLock" and not l._forceSticky then return W:SelectBest(I);elseif l._mode=="ManualOnly" and not l._forceSticky then return nil,nil;else local N,P=W:SelectBest(I);if N~=nil then l._locked=N;end;return N,P;end;end
 index2.Destroy = function(arg)
 arg._inputEnded:Disconnect()
 end
@@ -28386,6 +28387,7 @@ if not arg._active or arg3 == nil or v130(arg3, arg4.ActivationConditions) then
 arg:_Reset()
 return
 end
+arg._targetLock._forceSticky = type(arg4.Mode) == "table" and arg4.Mode.Type == "Smoothlock"
 local v134, v135 = arg._targetLock:Select(arg._lastHitbox)
 if v134 == nil or v135 == nil then
 arg:_Reset()
@@ -28404,7 +28406,17 @@ return
 end
 if not v117.isBlockedFor("Aimbot", 0) then
 v117.claim("Aimbot", v86[186])
-arg._aimApplier:Apply(v136 or arg._computeTargetPoint(workspace.CurrentCamera, v133(), v135), arg2, arg4.Mode, v86[34])
+local aimPoint = v136 or arg._computeTargetPoint(workspace.CurrentCamera, v133(), v135)
+if arg._targetLock._forceSticky and aimPoint ~= nil then
+local stick = tonumber(arg4.Mode.Stickiness) or 100
+if stick < 100 and arg._targetLock._locked ~= nil then
+local breakPx = workspace.CurrentCamera.ViewportSize.Y * (0.05 + 0.95 * math.max(0, stick) / 100)
+if (aimPoint - arg._aimApplier._getAimOrigin()).Magnitude > breakPx then
+arg._targetLock._locked = nil
+end
+end
+end
+arg._aimApplier:Apply(aimPoint, arg2, arg4.Mode, v86[34])
 else
 v117.release("Aimbot")
 end
@@ -52978,7 +52990,7 @@ return h6.c
 end
 end
 do
-local function fn35() tbl17 .aF(); tbl17 .aE();local I,W,N,P,a= tbl17 .dX(), tbl17 .h5(), tbl17 .h6(), tbl17 .h3(), tbl17 .a7();local function l(e,c)N(e,"Enable Aimbot",{"Always","Toggle","Hold"},{"Aimbot"},true);local N,E=c.Options,c.Labels;e:AddMultiDropdown({Label="Activation Rules",Options=P(N),Default=I(a(N)),Config={"Aimbot","ActivationConditions"},Labels=E});e:AddSlider({Label="Reaction Delay (s)",Min=0,Max=2,Step=0.01,Config={"Aimbot","ReactionTime"}});e:AddSlider({Label="Switch Delay (s)",Min=0,Max=2,Step=0.01,Config={"Aimbot","SwitchDelay"}});c={"Lock","Linear","Spring"};table.insert(c,3,"AI");E=e:AddDropdown({Label="Aim Mode",Options=c,Config={"Aimbot","Mode","Type"}});e:AddGroup({Source=E,Option="Linear"}):AddSlider({Label="Linear Speed",Min=0.01,Max=1,Step=0.01,Config={"Aimbot","Mode","Speed"}});e:AddGroup({Source=E,Option="AI"}):AddSlider({Label="AI Speed",Min=0.01,Max=1,Step=0.01,Config={"Aimbot","Mode","Speed"}});e:AddGroup({Source=E,Option="Spring"}):AddSlider({Label="Spring Speed",Min=0.01,Max=1,Step=0.01,Config={"Aimbot","Mode","Speed"}});e:AddToggle({Label="Attack Monsters",Height=24,Tooltip="Also aim at the tower monsters (Aimbot and Silent Aim both).",Config={"Aimbot","TargetMonsters"}});end;local function I(N)local P=N:AddToggle({Label="Enable Target Lock",Config={"Aimbot","TargetLock","Enabled"}});local a=N:AddKeybind({Row=P.Row,Modes={"Tap"},Default={Key="None",Mode="Tap"},InKeybindList=true,ListLabel="Target Lock",ConfigMap={Key={"Aimbot","TargetLock","Bind"},ShowInList={"Aimbot","TargetLock","BindShowInList"},Invisible={"Aimbot","TargetLock","BindInvisible"}}});a:SetFeatureEnabled(P.Value==true);P:Connect(P.ValueChanged,function(e)a:SetFeatureEnabled(e==true);end);N:AddGroup({Source=P}):AddDropdown({Label="Lock Mode",Options={"ToggleLock","AutoLock","ManualOnly"},Labels={ToggleLock="Toggle Lock",AutoLock="Auto Lock",ManualOnly="Manual Only"},Config={"Aimbot","TargetLock","Mode"}});end;return function(N,P)local a,e=N:AddSection({Title="Activation",Side="left"}),N:AddSection({Title="Target Lock",Side="right"});if P.PinHint~=nil then a:AddLabel({Label=P.PinHint});end;l(a,P.ActivationConditions);I(e);return W(N,"Aimbot",P);end;end
+local function fn35() tbl17 .aF(); tbl17 .aE();local I,W,N,P,a= tbl17 .dX(), tbl17 .h5(), tbl17 .h6(), tbl17 .h3(), tbl17 .a7();local function l(e,c)N(e,"Enable Aimbot",{"Always","Toggle","Hold"},{"Aimbot"},true);local N,E=c.Options,c.Labels;e:AddMultiDropdown({Label="Activation Rules",Options=P(N),Default=I(a(N)),Config={"Aimbot","ActivationConditions"},Labels=E});e:AddSlider({Label="Reaction Delay (s)",Min=0,Max=2,Step=0.01,Config={"Aimbot","ReactionTime"}});e:AddSlider({Label="Switch Delay (s)",Min=0,Max=2,Step=0.01,Config={"Aimbot","SwitchDelay"}});c={"Lock","Linear","Spring"};table.insert(c,3,"AI");table.insert(c,"Smoothlock");E=e:AddDropdown({Label="Aim Mode",Options=c,Config={"Aimbot","Mode","Type"}});e:AddGroup({Source=E,Option="Linear"}):AddSlider({Label="Linear Speed",Min=0.01,Max=1,Step=0.01,Config={"Aimbot","Mode","Speed"}});e:AddGroup({Source=E,Option="AI"}):AddSlider({Label="AI Speed",Min=0.01,Max=1,Step=0.01,Config={"Aimbot","Mode","Speed"}});e:AddGroup({Source=E,Option="Spring"}):AddSlider({Label="Spring Speed",Min=0.01,Max=1,Step=0.01,Config={"Aimbot","Mode","Speed"}});do local g=e:AddGroup({Source=E,Option="Smoothlock"});g:AddSlider({Label="Smoothlock Speed",Min=0.01,Max=1,Step=0.01,Config={"Aimbot","Mode","Speed"}});g:AddSlider({Label="Smoothlock Stickiness (%)",Min=0,Max=100,Step=1,Config={"Aimbot","Mode","Stickiness"}});end;e:AddToggle({Label="Attack Monsters",Height=24,Tooltip="Also aim at the tower monsters (Aimbot and Silent Aim both).",Config={"Aimbot","TargetMonsters"}});end;local function I(N)local P=N:AddToggle({Label="Enable Target Lock",Config={"Aimbot","TargetLock","Enabled"}});local a=N:AddKeybind({Row=P.Row,Modes={"Tap"},Default={Key="None",Mode="Tap"},InKeybindList=true,ListLabel="Target Lock",ConfigMap={Key={"Aimbot","TargetLock","Bind"},ShowInList={"Aimbot","TargetLock","BindShowInList"},Invisible={"Aimbot","TargetLock","BindInvisible"}}});a:SetFeatureEnabled(P.Value==true);P:Connect(P.ValueChanged,function(e)a:SetFeatureEnabled(e==true);end);N:AddGroup({Source=P}):AddDropdown({Label="Lock Mode",Options={"ToggleLock","AutoLock","ManualOnly"},Labels={ToggleLock="Toggle Lock",AutoLock="Auto Lock",ManualOnly="Manual Only"},Config={"Aimbot","TargetLock","Mode"}});end;return function(N,P)local a,e=N:AddSection({Title="Activation",Side="left"}),N:AddSection({Title="Target Lock",Side="right"});if P.PinHint~=nil then a:AddLabel({Label=P.PinHint});end;l(a,P.ActivationConditions);I(e);return W(N,"Aimbot",P);end;end
 tbl17.h7 = function()
 local h7 = tbl17.cache.h7
 if not h7 then
