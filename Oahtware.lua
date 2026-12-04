@@ -1,11 +1,5 @@
-getgenv().SNL_LOGO_IMAGE = getgenv().SNL_LOGO_IMAGE or ""
-getgenv().__SNL_T0 = os.clock()
-if getgenv().KiciaRebuild and getgenv().KiciaRebuild.Unload then
-pcall(getgenv().KiciaRebuild.Unload)
-end
+local K = { connections = {}, cleanups = {}, destroyed = false, Env = { SNL_LOGO_IMAGE = "", __SNL_T0 = os.clock() } }
 if not game:IsLoaded() then game.Loaded:Wait() end
-local K = { connections = {}, cleanups = {}, destroyed = false }
-getgenv().KiciaRebuild = K
 K.Build = "Oahtware 2026-11-24: Magic Bullets section built on the Silent Aim grid (mobile fix)"
 warn("[Kicia Rebuild] build " .. K.Build)
 local Players = game:GetService("Players")
@@ -46,42 +40,8 @@ K.hudParent = hudParent
 function K.track(c) K.connections[#K.connections + 1] = c return c end
 function K.onUnload(f) K.cleanups[#K.cleanups + 1] = f end
 do
-local env = getgenv()
-local oldPcall = env.__KiciaOrigPcall or pcall
-env.__KiciaOrigPcall = oldPcall
 local S = { total = 0, keys = {}, nkeys = 0, new = {}, lines = 0, dropped = 0, busy = false }
 K.Swallowed = S
-local function describe(f)
-if type(f) ~= "function" then return "?" end
-local ok, src, line = oldPcall(debug.info, f, "sl")
-if ok then return tostring(src) .. ":" .. tostring(line) end
-return "?"
-end
-local function report(f, err)
-if S.busy then return end
-S.total += 1
-local key = type(err) == "string" and err or tostring(err)
-local e = S.keys[key]
-if e then e.n += 1 return end
-if S.nkeys >= 600 then S.dropped += 1 return end
-S.busy = true
-e = { n = 1, where = describe(f), msg = string.sub(key, 1, 300) }
-S.keys[key] = e
-S.nkeys += 1
-S.new[#S.new + 1] = e
-S.busy = false
-end
-local function finish(f, ok, ...)
-if not ok then report(f, (...)) end
-return ok, ...
-end
-local function wrapped(f, ...)
-return finish(f, oldPcall(f, ...))
-end
-env.pcall = wrapped
-K.onUnload(function()
-if env.pcall == wrapped then env.pcall = oldPcall end
-end)
 end
 do
 local wrf, apf, rdf = K.fn("writefile"), K.fn("appendfile"), K.fn("readfile")
@@ -693,7 +653,7 @@ local getconnections = K.fn("getconnections") or function() return {} end
 local setclipboard = K.fn("setclipboard") or K.fn("toclipboard") or function() end
 local InstanceHandle
 pcall(function() InstanceHandle = getfenv(0).InstanceHandle end)
-if InstanceHandle == nil then pcall(function() InstanceHandle = getgenv().InstanceHandle end) end
+if InstanceHandle == nil then pcall(function() InstanceHandle = K.Env.InstanceHandle end) end
 if InstanceHandle == nil then InstanceHandle = { new = function(x) return x end } end
 tbl17.k = function() return { new = function(name) return Trove.new(name) end } end
 do
@@ -13741,7 +13701,7 @@ arg3:Bind(imageLabel, v86[156], "Accent")
 end
 imageLabel.Parent = frame2
 if image ~= nil and image == K.LithiumLogo then
-local snlImg = tostring(getgenv().SNL_LOGO_IMAGE or ""):match("%d+")
+local snlImg = tostring(K.Env.SNL_LOGO_IMAGE or ""):match("%d+")
 if snlImg then
 imageLabel.Image = "rbxassetid://" .. snlImg
 else
@@ -14314,7 +14274,7 @@ else
 arg:Bind(instance, "ImageColor3", "Accent")
 end
 if image ~= nil and image == K.LithiumLogo then
-local snlImg = tostring(getgenv().SNL_LOGO_IMAGE or ""):match("%d+")
+local snlImg = tostring(K.Env.SNL_LOGO_IMAGE or ""):match("%d+")
 if snlImg then
 instance.Image = "rbxassetid://" .. snlImg
 else
@@ -17490,7 +17450,7 @@ local connections = {}
 local character, rootPart, humanoid
 local Utility, EnumLibrary, FighterController
 local lastShotTime, killAuraConn, autoEquipThread = 0, nil, nil
-local lastPredFire, lastToolUse, hookedTools, hookedToolCount = 0, {}, {}, 0
+local lastPredFire, lastToolUse = 0, {}
 local frameStamp, frameCount = -1, 0
 local orbitAngle = 0
 local undergroundAngle, undergroundConn, savedRootJointC0 = 0, nil, nil
@@ -17775,49 +17735,12 @@ root.AssemblyAngularVelocity = Vector3.zero
 end)
 end)
 end
-local function hookToolActivate(tool)
-if not tool or hookedTools[tool] or hookedToolCount >= 64 then
-return
-end
-hookedTools[tool] = true
-hookedToolCount = hookedToolCount + 1
-pcall(function()
-local original
-original = hookfunction(tool.Activate, function(selfArg, ...)
-if not checkcaller() and selfArg == tool then
-local owner = tool.Parent and tool.Parent.Parent
-if owner and owner ~= localPlayer and owner.Character then
-lastToolUse[owner] = tick()
-end
-end
-return original(selfArg, ...)
-end)
-end)
-end
-local function hookAllPlayerTools()
-for _, otherPlayer in ipairs(Players:GetPlayers()) do
-if otherPlayer ~= localPlayer and otherPlayer.Character then
-local tool = otherPlayer.Character:FindFirstChildOfClass("Tool")
-if tool then
-hookToolActivate(tool)
-end
-pcall(function()
-otherPlayer.Character.ChildAdded:Connect(function(child)
-if child:IsA("Tool") then
-hookToolActivate(child)
-end
-end)
-end)
-end
-end
-end
 local function disablePrediction()
 disconnectConn("pred")
 predictCfg.predEnabled = false
 end
 local function enablePrediction()
 disconnectConn("pred")
-hookAllPlayerTools()
 connections.pred = RunService.Heartbeat:Connect(function()
 if not predictCfg.predEnabled then
 disconnectConn("pred")
@@ -29854,7 +29777,7 @@ index2._Load = function(arg)
 if arg._restore ~= nil then
 return v116.VoidOk
 end
-if getgenv().KiciaNoRepHook == true then
+if K.Env.KiciaNoRepHook == true then
 return v116.VoidOk
 end
 local v119 = v102(replicatedController, "_ObjectChanged")
@@ -54660,7 +54583,7 @@ end
 end
 do
 local function fn35()local I,W= tbl17 .bG(), tbl17 .aE(); tbl17 .hN();local N,P,a,e,c,E,p,T= tbl17 .h_(), tbl17 .ij(), tbl17 .ip(), tbl17 .n(), tbl17 .iw(), tbl17 .i_(), tbl17 .je(),cloneref(game:GetService("Players")).LocalPlayer;return function(l)
-if getgenv().KhForceMobileUi==true then W.ForceMobileLayout();end
+if K.Env.KhForceMobileUi==true then W.ForceMobileLayout();end
 local function build()
 local t=W.Menu.new({Icon=K.LithiumLogo,Title="Oahtware | Rivals",Directory=K.AccountDir,Config=l.ReactiveStoreAdapter,ColorAnimation=l.ColorAnimation,Persistence=I,State=l.GeneralState,StateData=l.GeneralStateData,OnUnload=function()e:Destroy();end})
 e:Add(t)
@@ -54671,7 +54594,7 @@ P(l,t);E(l,t);c(l,t);N(l,t);p(l,t);a(l,t);t:AddSettingsTab()
 return t
 end
 local t=build()
-t:SetVisible(not(l.GeneralStateData.SilentLoad==true or getgenv().SILENT==true),true)
+t:SetVisible(not(l.GeneralStateData.SilentLoad==true or K.Env.SILENT==true),true)
 end;end
 tbl17.jf = function()
 local jf = tbl17.cache.jf
@@ -56632,7 +56555,7 @@ return CFrame.new(math.random(-1000000, 1000000), math.random(5000, 10000), rand
 end
 local v121 = (flag19 and { tbl18 } or { tbl20 })[1]
 local v122 = (flag19 and { tbl19 } or { tbl21 })[v86[63]]
-local okPace, paceOn = pcall(function() return getgenv().KiciaKHGunPace == true end)
+local okPace, paceOn = pcall(function() return K.Env.KiciaKHGunPace == true end)
 if okPace and paceOn and os.clock() < (arg4._nextLikelyShotRequestAt or 0) then
 K.RagePaced = (K.RagePaced or 0) + 1
 return n, nil
@@ -58282,7 +58205,7 @@ if char then
 local ok, cd = pcall(function() return char:GetAttribute("_deflect_cooldown") end)
 if ok and type(cd) == "number" and tick() < cd then return true end
 end
-local shared = getgenv().InstanceKatanaUsers
+local shared = K.Env.InstanceKatanaUsers
 if type(shared) == "table" and shared[player] then return true end
 return false
 end
@@ -58316,7 +58239,7 @@ end
 return false
 end
 local function rageIsHacker(player)
-local flagged = getgenv().InstanceHackerFlagged
+local flagged = K.Env.InstanceHackerFlagged
 return type(flagged) == "table" and flagged[player] == true
 end
 local function rageSlotConfig(slot)
@@ -58340,7 +58263,7 @@ return ok and result == true
 end
 local monsters = { Enabled = false, Types = nil }
 MD3.LYMonsters = monsters
-getgenv().LYRage = rage
+K.Env.LYRage = rage
 local enemyController
 local TYPE_CLASSES = {
 { "Explosive", "ClientExplosiveZombie" },
@@ -59116,7 +59039,7 @@ local hide = sethiddenproperty or set_hidden_property or set_hidden_prop
 if type(hide) ~= "function" or not root then return false end
 local target = part or root
 local value = target
-local handle = getgenv().InstanceHandle
+local handle = K.Env.InstanceHandle
 if type(handle) == "table" and type(handle.new) == "function" then
 local okHandle, made = pcall(handle.new, target)
 if okHandle and made ~= nil then value = made end
@@ -59611,8 +59534,8 @@ or { [utf8.char(1)] = shot, [utf8.char(2)] = true }),
 nil
 )
 end)
-if type(getgenv().InstanceMarkCombatShot) == "function" then
-getgenv().InstanceMarkCombatShot()
+if type(K.Env.InstanceMarkCombatShot) == "function" then
+K.Env.InstanceMarkCombatShot()
 end
 return true
 end
@@ -60599,7 +60522,7 @@ local function isUE()
 return ueS.IsUE()
 end
 local function khGunUE()
-local ok, value = pcall(function() return getgenv().KiciaKHGunUE end)
+local ok, value = pcall(function() return K.Env.KiciaKHGunUE end)
 return ok and value == true
 end
 local function ueVoidPlan(arg, item, rootPart, status)
@@ -63512,7 +63435,7 @@ tbl17.hB = function() return nil end
 tbl17.hN = function() return nil end
 tbl17.hM = function() return nil end
 tbl17.jx = function() return nil end
-warn(string.format("[Load] modules defined: %.2fs", os.clock() - getgenv().__SNL_T0))
+warn(string.format("[Load] modules defined: %.2fs", os.clock() - K.Env.__SNL_T0))
 local GlobalTrove = tbl17.n()
 tbl17.w().ensureStorageDirectories("kiciarebuild/rivals")
 tbl17.w().ensureStorageDirectories(K.AccountDir)
@@ -64816,7 +64739,7 @@ if K.destroyed then return end
 K.destroyed = true
 for _, f in ipairs(K.cleanups) do pcall(f) end
 pcall(function() GlobalTrove:Destroy() end)
-if getgenv().KiciaRebuild == K then getgenv().KiciaRebuild = nil end
+if K.Env.KiciaRebuild == K then K.Env.KiciaRebuild = nil end
 end
 tbl17.j1()(boot)
-warn(string.format("[Load] startup finished: %.2fs (menu may still be filling in)", os.clock() - getgenv().__SNL_T0))
+warn(string.format("[Load] startup finished: %.2fs (menu may still be filling in)", os.clock() - K.Env.__SNL_T0))
