@@ -1,4 +1,4 @@
-local K = { connections = {}, cleanups = {}, destroyed = false, Env = { SNL_LOGO_IMAGE = "", __SNL_T0 = os.clock(), LoadingGuiNames = {}, LoadWaitMax = 1 } }
+local K = { connections = {}, cleanups = {}, destroyed = false, Env = { SNL_LOGO_IMAGE = "", __SNL_T0 = os.clock(), LoadingGuiNames = {}, LoadWaitMax = 1, Profile = false } }
 if not game:IsLoaded() then game.Loaded:Wait() end
 do
 local deadline = os.clock() + (tonumber(K.Env.LoadWaitMax) or 1)
@@ -29,7 +29,7 @@ while not ready() and os.clock() < deadline do
 task.wait(0.1)
 end
 end
-K.Build = "Oahtware 2026-12-04c: Shakylock, Blurry Textures rule, MB1/MB2 keybind fix, 1s load wait"
+K.Build = "Oahtware 2026-12-04d: Frie Rage removed, blur restore fix, optional Profile report"
 warn("[Kicia Rebuild] build " .. K.Build)
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -40,6 +40,242 @@ local HttpService = game:GetService("HttpService")
 local SoundService = game:GetService("SoundService")
 local Lighting = game:GetService("Lighting")
 local player = Players.LocalPlayer
+-- Visual-only mobile firing feedback. Uses ordinary GUI objects and render callbacks.
+do
+local Indicator = {}
+Indicator.__index = Indicator
+local blue = Color3.fromRGB(0, 190, 255)
+local function normalized(value)
+return string.lower(tostring(value)):gsub("[^%w]", "")
+end
+local function actionName(value)
+local name = normalized(value)
+return name == "fire" or name == "firebutton" or name == "buttonfire" or name == "primaryfire"
+or name == "primaryfirebutton" or name == "shoot" or name == "shootbutton" or name == "buttonshoot"
+or name == "startshooting" or name == "shooting" or name == "shootcontrol" or name == "shootingbutton"
+end
+local function visible(object, gui)
+if not object or not object:IsDescendantOf(gui) then return false end
+local node = object
+while node and node ~= gui do
+if node:IsA("GuiObject") and not node.Visible then return false end
+if node:IsA("ScreenGui") and not node.Enabled then return false end
+node = node.Parent
+end
+return true
+end
+local function score(object, gui)
+if not visible(object, gui) then return nil end
+local node, depth, action, mobile = object, 0, false, false
+while node and node ~= gui and depth < 9 do
+local name = normalized(node.Name)
+if name:find("oahtware", 1, true) or name:find("kicia", 1, true) then return nil end
+if depth < 3 then
+if actionName(name) then action = true end
+for _, key in ipairs({"Action", "ActionName", "Input", "InputName", "Control"}) do
+local ok, value = pcall(function() return node:GetAttribute(key) end)
+if ok and value and actionName(value) then action = true end
+end
+end
+if name:find("mobile", 1, true) or name:find("touch", 1, true) then mobile = true end
+node, depth = node.Parent, depth + 1
+end
+if not action or not (mobile or UserInputService.TouchEnabled) then return nil end
+return (mobile and 20 or 0) + (actionName(object.Name) and 10 or 0) + (object:IsA("GuiButton") and 6 or 0)
+end
+local function continuous(weapon)
+local info = weapon and weapon.Info or {}
+for _, key in ipairs({"Automatic", "IsAutomatic", "AutoFire", "FullAuto", "Continuous"}) do
+if type(info[key]) == "boolean" then return info[key] end
+end
+local mode = normalized(info.FireMode or "")
+if mode == "auto" or mode == "automatic" or mode == "fullauto" then return true end
+if mode == "semi" or mode == "semiauto" or mode == "single" or mode == "burst" then return false end
+local spam = info.InputSpammingEnabled
+if type(spam) == "table" then
+local value = spam.StartShooting
+return value ~= nil and value ~= false
+end
+-- Older weapon definitions expose only their firing interval.
+return (tonumber(info.ShootCooldown) or 1) <= 0.2
+end
+local function sample(weapon)
+local inner = weapon and weapon.Inner
+local data = weapon and weapon._data
+return inner and tonumber(inner._shoot_cooldown), data and tonumber(data.Ammo), weapon and tonumber(weapon.ShotRequestCount)
+end
+function Indicator.new()
+local self = setmetatable({ _button=nil, _manual=nil, _nativeSaved={}, _nextScan=0,
+_weapon=nil, _firing=false, _held=false, _pulseUntil=0, _pendingUntil=0,
+_bound=false, _destroyed=false, _warned=false,
+_bindName="OahtwareMobileShoot_" .. HttpService:GenerateGUID(false) }, Indicator)
+Indicator.Current = self
+return self
+end
+function Indicator:_ClearVisual()
+if self._nativeSaved then
+for object, properties in pairs(self._nativeSaved) do
+for property, state in pairs(properties) do
+pcall(function()
+-- Preserve a newer state supplied by the game's own UI or a real touch.
+if object[property] == state.Applied then object[property] = state.Original end
+end)
+end
+end
+table.clear(self._nativeSaved)
+end
+end
+function Indicator:_SetNative(object, property, value)
+self._nativeSaved = self._nativeSaved or {}
+local saved = self._nativeSaved[object]
+if not saved then saved = {}; self._nativeSaved[object] = saved end
+local current = object[property]
+local state = saved[property]
+if not state then
+state = { Original = current, Applied = value }
+saved[property] = state
+elseif current ~= state.Applied then
+-- Remember the latest native idle/touch value before reasserting feedback.
+state.Original = current
+end
+state.Applied = value
+if current ~= value then object[property] = value end
+end
+function Indicator:_FindButton()
+local gui = player:FindFirstChild("PlayerGui")
+if not gui then return nil end
+local main = gui:FindFirstChild("MainGui")
+local mobile = main and main:FindFirstChild("MobileInputs")
+local buttons = mobile and mobile:FindFirstChild("Buttons")
+local exact = buttons and buttons:FindFirstChild("mobile_shoot")
+exact = exact or gui:FindFirstChild("mobile_shoot", true)
+if exact then
+self._hiddenNative = not visible(exact, gui)
+if exact:IsA("GuiObject") and not self._hiddenNative then return exact end
+return nil
+end
+if self._manual and visible(self._manual, gui) then return self._manual end
+return nil
+end
+function Indicator:_Show()
+local gui = player:FindFirstChild("PlayerGui")
+if not gui then self:_ClearVisual() return end
+local button = self._button
+if button and not visible(button, gui) then
+self:_ClearVisual()
+self._button, button = nil, nil
+end
+if not button and os.clock() >= self._nextScan then
+self._nextScan = os.clock() + 0.25
+button = self:_FindButton()
+self._button = button
+end
+if not button then
+if not self._warned then
+self._warned = true
+warn(self._hiddenNative and "[Oahtware] mobile_shoot is hidden. Enable/show the shoot button in the game's mobile layout; Oahtware will not override your layout visibility." or "[Oahtware] Native mobile_shoot control not found in PlayerGui.")
+end
+return
+end
+local container = button:FindFirstChild("IconContainer")
+local icon = container and container:FindFirstChild("Icon")
+if not container or not container:IsA("ImageLabel") or not icon or not icon:IsA("ImageLabel") then
+if not self._warnedStructure then
+self._warnedStructure = true
+warn("[Oahtware] mobile_shoot is missing its native IconContainer/Icon artwork; no overlay will be created.")
+end
+return
+end
+-- Recorded native shared-button pressed styling. Keep the game's image assets.
+-- The visible blue appearance is in these existing ImageLabels, not PressedImage.
+self:_SetNative(container, "ImageTransparency", 0)
+self:_SetNative(icon, "ImageTransparency", 0)
+self:_SetNative(icon, "ImageColor3", blue)
+end
+function Indicator:TrackWeapon(weapon)
+if self._weapon == weapon then return end
+self._weapon = weapon
+self._cooldown, self._ammo, self._shots = sample(weapon)
+self._firing, self._held = false, false
+self._pulseUntil, self._pendingUntil = 0, 0
+self:_ClearVisual()
+end
+function Indicator:_PollShot()
+local cooldown, ammo, shots = sample(self._weapon)
+local fired = (cooldown and self._cooldown and cooldown > self._cooldown + 0.0001)
+or (ammo and self._ammo and ammo < self._ammo)
+or (shots and self._shots and shots > self._shots)
+self._cooldown, self._ammo, self._shots = cooldown, ammo, shots
+if fired and (self._firing or os.clock() <= self._pendingUntil) and not continuous(self._weapon) then
+self._pulseUntil = os.clock() + 0.5
+end
+return fired == true
+end
+function Indicator:_Render()
+if self._destroyed then return end
+self:_PollShot()
+local hasAmmo = self._ammo == nil or self._ammo > 0
+if (self._held and hasAmmo) or os.clock() < self._pulseUntil then self:_Show() else self:_ClearVisual() end
+end
+function Indicator:_StartRender()
+if self._bound then return end
+self._bound = true
+RunService:BindToRenderStep(self._bindName, Enum.RenderPriority.Last.Value + 100, function()
+self:_Render()
+end)
+end
+function Indicator:SetFiring(firing, weapon)
+if self._destroyed then return end
+self:TrackWeapon(weapon)
+self:_StartRender()
+local rising = firing == true and not self._firing
+self._firing = firing == true
+self._held = self._firing and continuous(weapon)
+if self._firing then self._pendingUntil = os.clock() + 0.15 end
+local observed = self:_PollShot()
+-- A single request can precede the client's ammo/cooldown update by a frame.
+-- Only the rising edge gets a fallback pulse; repeated requests cannot extend it.
+if rising and not observed and not continuous(weapon) and (self._ammo == nil or self._ammo > 0) then self._pulseUntil = os.clock() + 0.5 end
+self:_Render()
+end
+function Indicator:SetActive(active)
+if active then self:SetFiring(true, self._weapon) return end
+self._firing, self._held = false, false
+self._pulseUntil, self._pendingUntil = 0, 0
+self:_ClearVisual()
+if self._bound then RunService:UnbindFromRenderStep(self._bindName); self._bound = false end
+end
+function Indicator:BeginPick()
+if self._pickConnection then self._pickConnection:Disconnect() end
+warn("[Oahtware] Tap the game's shoot button once to select its visual control.")
+self._pickConnection = UserInputService.InputBegan:Connect(function(input)
+if input.UserInputType ~= Enum.UserInputType.Touch and input.UserInputType ~= Enum.UserInputType.MouseButton1 then return end
+local gui = player:FindFirstChild("PlayerGui")
+if not gui then return end
+local objects = gui:GetGuiObjectsAtPosition(input.Position.X, input.Position.Y)
+local choice
+for _, object in ipairs(objects) do
+if object.Name ~= "__OahtwareShootFeedback" and object:IsA("GuiButton") then choice = object; break end
+end
+choice = choice or objects[1]
+if not choice then return end
+if not choice then return end
+self._pickConnection:Disconnect(); self._pickConnection = nil
+self:_ClearVisual()
+self._manual, self._button = choice, choice
+self._nextScan, self._warned = 0, false
+warn("[Oahtware] Selected mobile shoot control: " .. choice:GetFullName())
+end)
+end
+function Indicator:Destroy()
+self:SetActive(false)
+self._destroyed = true
+if self._pickConnection then self._pickConnection:Disconnect(); self._pickConnection = nil end
+self._manual, self._button, self._weapon = nil, nil, nil
+if Indicator.Current == self then Indicator.Current = nil end
+end
+K.MobileShootIndicator = Indicator
+end
 K.AccountId = tostring(player.UserId)
 K.AccountDir = "kiciarebuild/rivals/accounts/" .. K.AccountId
 local rawget, rawset = rawget, rawset
@@ -17198,7 +17434,7 @@ Labels = { NotReloading = "Not Reloading", ScopedIn = "Scoped In" },
 },
 TargetConditions = { Options = { Vulnerable = true, NotDeflecting = true, NotShielded = true }, Labels = {} },
 TargetHitboxes = { Kind = "Stateful", Classes = fn36() },
-Extension = { ReactionTime = 0, ReleaseTime = 0 },
+Extension = { ReactionTime = 0, ReleaseTime = 0, MobileShootButton = false, TargetMonsters = false },
 }
 return {
 BuildSpec = tbl18,
@@ -24230,12 +24466,46 @@ local n = arg2 - arg._getAimOrigin()
 arg._move(n.X, n.Y)
 end
 index2._Linear = function(I,W,N)local P= compute (I._getAimOrigin(),W,N*10);if P~=nil then I._move(P.X,P.Y);end;end
+-- Quadratic easing follows the current target over a speed-controlled duration.
+-- Apply only the new portion of the curve, rather than restarting it each frame.
+index2._ResetEase = function(self)
+self._easeState = nil
+end
+index2._Ease = function(self, target, dt, speed, mode)
+if target == nil then self:_ResetEase() return end
+local origin = self._getAimOrigin()
+local delta = target - origin
+if delta.X ~= delta.X or delta.Y ~= delta.Y then self:_ResetEase() return end
+local step = tonumber(dt)
+if not step or step ~= step or step <= 0 then step = 1 / 60 end
+step = math.min(step, 0.1)
+local rate = tonumber(speed)
+if not rate or rate ~= rate then rate = 0.1 end
+rate = math.clamp(rate, 0.01, 1)
+local duration = 0.05 + (1 - (rate - 0.01) / 0.99) * 0.95
+local state = self._easeState
+if not state or state.Mode ~= mode or state.Speed ~= rate then
+state = { Mode = mode, Speed = rate, Elapsed = 0 }
+self._easeState = state
+end
+local previous = math.clamp(state.Elapsed / duration, 0, 1)
+state.Elapsed = math.min(duration, state.Elapsed + step)
+local current = math.clamp(state.Elapsed / duration, 0, 1)
+local before, after
+if mode == "EaseIn" then
+before, after = previous * previous, current * current
+else
+before, after = 1 - (1 - previous) ^ 2, 1 - (1 - current) ^ 2
+end
+local alpha = previous >= 1 and 1 or math.clamp((after - before) / math.max(1e-8, 1 - before), 0, 1)
+self._move(delta.X * alpha, delta.Y * alpha)
+end
 index2._Ai = function(I,W,N,P)local a= compute2 (I._getAimOrigin(),W,N,P);if a~=nil then I._move(a.X,a.Y);end;end
 index2._Spring = function(l,I,W,N)local P=l._getAimOrigin();local a=l._spring:Compute(P,I,W,N);if a~=nil then l._move(a.X,a.Y);end;end
 index2._Smoothlock = function(l,I,W,N)local P=l._getAimOrigin();local a=I-P;if a.X~=a.X or a.Y~=a.Y then return;end;local e=(type(W)=="number" and W>0 and W<1)and W or 1/60;local c=math.max(0.01,tonumber(N)or 0.1)*60;local E=1-math.exp(-c*e);l._move(a.X*E,a.Y*E);end
 index2._Shakylock = function(l,I,W,N,S)local P=l._getAimOrigin();local t=os.clock();local m=math.max(0,tonumber(S)or 0);local ox=math.clamp(math.noise(t*7.3,0.5,0.11)*2*m,-m,m);local oy=math.clamp(math.noise(t*6.1,0.9,0.37)*2*m,-m,m);local a=I+Vector2.new(ox,oy)-P;if a.X~=a.X or a.Y~=a.Y then return;end;local e=(type(W)=="number" and W>0 and W<1)and W or 1/60;local c=math.max(0.01,tonumber(N)or 0.1)*60;local E=1-math.exp(-c*e);l._move(a.X*E,a.Y*E);end
 index2._SigmaMouse = function(l,I,W)local N=l._getAimOrigin();local P=l._sigma:Compute(N,I,W);if P~=nil then l._move(P.X,P.Y);end;end
-index2.Apply = function(l,I,W,N,P)if N.Type=="Lock" or N.Type=="Deathlock"then l:_Lock(I);elseif N.Type=="Linear"then l:_Linear(I,N.Speed);elseif N.Type=="AI"then if P then l:_Ai(I,W,N.Speed);else l:_Linear(I,N.Speed);end;elseif N.Type=="Spring"then l:_Spring(I,W,N.Speed);elseif N.Type=="Smoothlock"then l:_Smoothlock(I,W,N.Speed);elseif N.Type=="Shakylock"then l:_Shakylock(I,W,N.Speed,N.Shake);elseif N.Type=="SigmaMouse"then l:_SigmaMouse(I,W);end;end
+index2.Apply = function(l,I,W,N,P)if N.Type=="Lock" or N.Type=="Deathlock"then l:_Lock(I);elseif N.Type=="Linear"then l:_Linear(I,N.Speed);elseif N.Type=="EaseIn" or N.Type=="EaseOut"then l:_Ease(I,W,N.Speed,N.Type);elseif N.Type=="AI"then if P then l:_Ai(I,W,N.Speed);else l:_Linear(I,N.Speed);end;elseif N.Type=="Spring"then l:_Spring(I,W,N.Speed);elseif N.Type=="Smoothlock"then l:_Smoothlock(I,W,N.Speed);elseif N.Type=="Shakylock"then l:_Shakylock(I,W,N.Speed,N.Shake);elseif N.Type=="SigmaMouse"then l:_SigmaMouse(I,W);end;end
 return index2
 end
 tbl17.cf = function()
@@ -28190,7 +28460,7 @@ end
 return MT.AppendStates(l._fighters, out)
 end
 index2.PreScan = function(I)I._shooterPosition= v117 ().Position;end
-index2.TargetMeetsConditions = function(I,W)if not W.Character.State.Alive then return false;end;local N=I._conditions;if N.Vulnerable and(W:IsInvincible())then return false;end;local P=I._innerContext;if P~=nil then local a=P.ItemBehaviors:GetEquipped();if a~=nil and( v115 .isShielded(a,W,I._shooterPosition,N.NotDeflecting,N.NotShielded))then return false;end;end;return true;end
+index2.TargetMeetsConditions = function(I,W)if W.IsMonster and (not config.Data.Aimbot.TargetMonsters or not MT.IsValidState(W,I._fighters)) then return false;end;if not W.Character.State.Alive then return false;end;local N=I._conditions;if N.Vulnerable and(W:IsInvincible())then return false;end;local P=I._innerContext;if P~=nil then local a=P.ItemBehaviors:GetEquipped();if a~=nil and( v115 .isShielded(a,W,I._shooterPosition,N.NotDeflecting,N.NotShielded))then return false;end;end;return true;end
 index2.HitboxMeetsConditions = function(l,I,W)return l._hitboxMeetsConditions(l._shooterPosition,I,W);end
 index2.ResolveHitboxes = function(l,I)local W=I.Character.State;local I,N,P=W.TargetPartsByName,W.Humanoid:GetState()==Enum.HumanoidStateType.Freefall and l._hitboxes.Air or l._hitboxes.Ground,l._resolvedHitboxes;table.clear(P);for l in N,nil,nil do table.insert(P,I[l]);end;return P;end
 return index2
@@ -28321,7 +28591,15 @@ local index2 = {}
 index2.__index = index2
 index2.new = function(arg, arg2, arg3)
 local stateByPlayer = arg.StateByPlayer
-local function fn38(I)local W= stateByPlayer [I.Player];return W~=nil and W.IsEnemy;end
+local function fn38(I)
+if I.IsMonster then
+local state = I.Character and I.Character.State
+local humanoid = state and state.Humanoid
+return data.Aimbot.TargetMonsters == true and state ~= nil and state.Alive == true and humanoid ~= nil and humanoid.Health > 0
+end
+local W = stateByPlayer[I.Player]
+return W ~= nil and W.IsEnemy
+end
 local v134 = v128.new()
 local aimbot = data.Aimbot
 local fov = aimbot.Fov
@@ -28411,6 +28689,8 @@ end
 fovRender:Update(arg2)
 end
 index2._Reset = function(arg)
+arg._aimApplier:_ResetEase()
+arg._easeTarget = nil
 arg._lastHitbox = nil
 arg._targetScreenPosition = nil
 arg._targetAcquisition:Reset()
@@ -28437,6 +28717,7 @@ v136 = arg._computeTargetPoint(workspace.CurrentCamera, v133(), v135)
 end
 arg._targetScreenPosition = v136
 if not arg._targetAcquisition:Acquire(arg2, v134, arg4.ReactionTime, arg4.SwitchDelay) then
+arg._aimApplier:_ResetEase()
 v117.release("Aimbot")
 return
 end
@@ -28452,8 +28733,16 @@ arg._targetLock._locked = nil
 end
 end
 end
+if lockType ~= "EaseIn" and lockType ~= "EaseOut" then
+arg._aimApplier:_ResetEase()
+arg._easeTarget = nil
+elseif arg._easeTarget ~= v134 then
+arg._aimApplier:_ResetEase()
+arg._easeTarget = v134
+end
 arg._aimApplier:Apply(aimPoint, arg2, arg4.Mode, v86[34])
 else
+arg._aimApplier:_ResetEase()
 v117.release("Aimbot")
 end
 end
@@ -49295,13 +49584,21 @@ _fighters = arg2,
 _worldInclude = arg3,
 _includedHitboxes = v119.DefaultProfile.HitboxSet,
 _targetHitboxes = data.Triggerbot.TargetHitboxes[v119.DefaultProfile.Class],
+_mobileShootIndicator = triggerbot:Add(K.MobileShootIndicator.new()),
 _active = false,
 _reactionElapsed = nil,
 _releaseRemaining = 0,
 }, index2)
 obj._trove:Add(v116:ObserveEnabledKeybind({ "Triggerbot" }, function(active)
 obj._active = active
+if not active then obj._mobileShootIndicator:SetActive(false) end
 end))
+triggerbot:Connect(v115:GetPropertyChangedSignal({ "Triggerbot", "MobileShootButton" }), function(enabled)
+if not enabled then obj._mobileShootIndicator:SetActive(false) end
+end)
+triggerbot:Connect(v115:GetPropertyChangedSignal({ "Triggerbot", "TargetMonsters" }), function()
+obj:ResetFiringState()
+end)
 local function fn36(...) end
 local v124 = nil
 triggerbot:Add(arg:ObserveContext("features.Triggerbot", function(arg4, arg5)
@@ -49311,6 +49608,7 @@ arg5:Connect(arg4.ItemBehaviors.EquippedItemChanged, fn37)
 fn37()
 end))
 triggerbot:Connect(arg.ContextRemoved, function()
+obj:ResetFiringState()
 obj._includedHitboxes = v119.DefaultProfile.HitboxSet
 end)
 triggerbot:Connect(v115:GetPropertyChangedSignal({ "Triggerbot", "TargetHitboxes" }), function()
@@ -49324,12 +49622,50 @@ end
 index2.ResetFiringState = function(arg)
 arg._reactionElapsed = nil
 arg._releaseRemaining = 0
+arg._mobileShootIndicator:SetActive(false)
+end
+-- Keep the shared world-include parameters unchanged; only Triggerbot adds NPC parts.
+index2._GetTriggerParams = function(self, settings)
+local base = self._worldInclude:GetParamsIncluding(self._includedHitboxes)
+if not base or not settings.TargetMonsters then return base, nil end
+if not self._monsterRaycastParams then
+self._monsterRaycastParams = RaycastParams.new()
+self._monsterRaycastParams.FilterType = Enum.RaycastFilterType.Include
+self._monsterRaycastInstances = {}
+self._monsterTargets = {}
+self._monsterByPart = {}
+end
+local instances, targets, byPart = self._monsterRaycastInstances, self._monsterTargets, self._monsterByPart
+table.clear(instances)
+table.clear(targets)
+table.clear(byPart)
+for _, instance in ipairs(base.FilterDescendantsInstances) do table.insert(instances, instance) end
+tbl17.MT().AppendStates(self._fighters, targets)
+for _, target in ipairs(targets) do
+local state = target.Character.State
+local airborne = state.Humanoid:GetState() == Enum.HumanoidStateType.Freefall
+local selection = airborne and self._targetHitboxes.Air or self._targetHitboxes.Ground
+for name, enabled in pairs(selection) do
+local part = enabled and state.TargetPartsByName[name] or nil
+if part and part.Parent and not byPart[part] then
+byPart[part] = target
+table.insert(instances, part)
+end
+end
+end
+local params = self._monsterRaycastParams
+params.IgnoreWater = base.IgnoreWater
+params.CollisionGroup = base.CollisionGroup
+params.RespectCanCollide = base.RespectCanCollide
+params.FilterDescendantsInstances = instances
+return params, byPart
 end
 index2._CheckCrosshair = function(arg, arg2, arg3)
 local currentCamera = v123.CurrentCamera
 local v124 = v122()
 local v125 = currentCamera:ViewportPointToRay(v124.X, v124.Y)
-local paramsIncluding = arg._worldInclude:GetParamsIncluding(arg._includedHitboxes)
+local paramsIncluding, monsterByPart = arg:_GetTriggerParams(arg3)
+if paramsIncluding == nil then return false end
 local hit = v123:Raycast(v125.Origin, v125.Direction * 2000, paramsIncluding)
 if hit == nil then
 return v86[153]
@@ -49338,7 +49674,8 @@ local model = hit.Instance:FindFirstAncestorOfClass("Model")
 if model == nil then
 return v86[153]
 end
-local v126 = arg._fighters.StateByModel[model]
+local monster = monsterByPart and monsterByPart[hit.Instance]
+local v126 = monster or arg._fighters.StateByModel[model]
 if v126 == nil or not v126.IsEnemy then
 return v86[153]
 end
@@ -49351,7 +49688,9 @@ if not state.Alive then
 return false
 end
 local freefall = Enum.HumanoidStateType.Freefall
-if not (state.Humanoid:GetState() == freefall and arg._targetHitboxes.Air or arg._targetHitboxes.Ground)[hit.Instance.Name] then
+-- NPC parts can be named Head/Torso rather than HitboxHead/HitboxBody.
+-- _GetTriggerParams already applies the selected logical hitbox keys to NPCs.
+if not monster and not (state.Humanoid:GetState() == freefall and arg._targetHitboxes.Air or arg._targetHitboxes.Ground)[hit.Instance.Name] then
 return v86[153]
 end
 local notDeflecting = targetConditions.NotDeflecting
@@ -49377,6 +49716,11 @@ if equipped == nil or equipped.__type ~= "Gun" or v120(equipped, triggerbot.Acti
 arg:ResetFiringState()
 return
 end
+if triggerbot.MobileShootButton then
+arg._mobileShootIndicator:TrackWeapon(equipped)
+else
+arg._mobileShootIndicator:SetActive(false)
+end
 local v124 = arg:_CheckCrosshair(equipped, triggerbot)
 if v124 then
 if arg._reactionElapsed == nil then
@@ -49390,11 +49734,15 @@ end
 if v124 and arg._reactionElapsed ~= nil and arg._reactionElapsed >= triggerbot.ReactionTime then
 arg._releaseRemaining = triggerbot.ReleaseTime
 inner.FighterState:Input("StartShooting")
+if triggerbot.MobileShootButton then arg._mobileShootIndicator:SetFiring(true, equipped) end
 return
 end
 arg._releaseRemaining = math.max(0, arg._releaseRemaining - arg2)
 if arg._releaseRemaining > v86[186] then
 inner.FighterState:Input("StartShooting")
+if triggerbot.MobileShootButton then arg._mobileShootIndicator:SetFiring(true, equipped) end
+else
+if triggerbot.MobileShootButton then arg._mobileShootIndicator:SetFiring(false, equipped) end
 end
 end
 return index2
@@ -53026,7 +53374,7 @@ return h6.c
 end
 end
 do
-local function fn35() tbl17 .aF(); tbl17 .aE();local I,W,N,P,a= tbl17 .dX(), tbl17 .h5(), tbl17 .h6(), tbl17 .h3(), tbl17 .a7();local function l(e,c)N(e,"Enable Aimbot",{"Always","Toggle","Hold"},{"Aimbot"},true);local N,E=c.Options,c.Labels;e:AddMultiDropdown({Label="Activation Rules",Options=P(N),Default=I(a(N)),Config={"Aimbot","ActivationConditions"},Labels=E});e:AddSlider({Label="Reaction Delay (s)",Min=0,Max=2,Step=0.01,Config={"Aimbot","ReactionTime"}});e:AddSlider({Label="Switch Delay (s)",Min=0,Max=2,Step=0.01,Config={"Aimbot","SwitchDelay"}});c={"Lock","Linear","Spring"};table.insert(c,3,"AI");table.insert(c,"Smoothlock");table.insert(c,"Deathlock");table.insert(c,"Shakylock");E=e:AddDropdown({Label="Aim Mode",Options=c,Config={"Aimbot","Mode","Type"}});e:AddGroup({Source=E,Option="Linear"}):AddSlider({Label="Linear Speed",Min=0.01,Max=1,Step=0.01,Config={"Aimbot","Mode","Speed"}});e:AddGroup({Source=E,Option="AI"}):AddSlider({Label="AI Speed",Min=0.01,Max=1,Step=0.01,Config={"Aimbot","Mode","Speed"}});e:AddGroup({Source=E,Option="Spring"}):AddSlider({Label="Spring Speed",Min=0.01,Max=1,Step=0.01,Config={"Aimbot","Mode","Speed"}});do local g=e:AddGroup({Source=E,Option="Smoothlock"});g:AddSlider({Label="Smoothlock Speed",Min=0.01,Max=1,Step=0.01,Config={"Aimbot","Mode","Speed"}});local okG,errG=pcall(function()g:AddSlider({Label="Smoothlock Stickiness (%)",Min=0,Max=100,Step=1,Config={"Aimbot","Mode","Stickiness"}});end);if not okG then warn("[Smoothlock] stickiness slider failed: "..tostring(errG));end;end;do local g=e:AddGroup({Source=E,Option="Shakylock"});g:AddSlider({Label="Shaky Speed",Min=0.01,Max=1,Step=0.01,Config={"Aimbot","Mode","Speed"}});local okS,errS=pcall(function()g:AddSlider({Label="Shake Amount (px)",Min=0,Max=40,Step=0.5,Config={"Aimbot","Mode","Shake"}});end);if not okS then warn("[Shakylock] shake slider failed: "..tostring(errS));end;end;e:AddToggle({Label="Attack Monsters",Height=24,Tooltip="Also aim at the tower monsters (Aimbot and Silent Aim both).",Config={"Aimbot","TargetMonsters"}});end;local function I(N)local P=N:AddToggle({Label="Enable Target Lock",Config={"Aimbot","TargetLock","Enabled"}});local a=N:AddKeybind({Row=P.Row,Modes={"Tap"},Default={Key="None",Mode="Tap"},InKeybindList=true,ListLabel="Target Lock",ConfigMap={Key={"Aimbot","TargetLock","Bind"},ShowInList={"Aimbot","TargetLock","BindShowInList"},Invisible={"Aimbot","TargetLock","BindInvisible"}}});a:SetFeatureEnabled(P.Value==true);P:Connect(P.ValueChanged,function(e)a:SetFeatureEnabled(e==true);end);N:AddGroup({Source=P}):AddDropdown({Label="Lock Mode",Options={"ToggleLock","AutoLock","ManualOnly"},Labels={ToggleLock="Toggle Lock",AutoLock="Auto Lock",ManualOnly="Manual Only"},Config={"Aimbot","TargetLock","Mode"}});end;return function(N,P)local a,e=N:AddSection({Title="Activation",Side="left"}),N:AddSection({Title="Target Lock",Side="right"});if P.PinHint~=nil then a:AddLabel({Label=P.PinHint});end;l(a,P.ActivationConditions);I(e);return W(N,"Aimbot",P);end;end
+local function fn35() tbl17 .aF(); tbl17 .aE();local I,W,N,P,a= tbl17 .dX(), tbl17 .h5(), tbl17 .h6(), tbl17 .h3(), tbl17 .a7();local function l(e,c)N(e,"Enable Aimbot",{"Always","Toggle","Hold"},{"Aimbot"},true);local N,E=c.Options,c.Labels;e:AddMultiDropdown({Label="Activation Rules",Options=P(N),Default=I(a(N)),Config={"Aimbot","ActivationConditions"},Labels=E});e:AddSlider({Label="Reaction Delay (s)",Min=0,Max=2,Step=0.01,Config={"Aimbot","ReactionTime"}});e:AddSlider({Label="Switch Delay (s)",Min=0,Max=2,Step=0.01,Config={"Aimbot","SwitchDelay"}});c={"Lock","Linear","Spring","EaseIn","EaseOut"};table.insert(c,3,"AI");table.insert(c,"Smoothlock");table.insert(c,"Deathlock");table.insert(c,"Shakylock");E=e:AddDropdown({Label="Aim Mode",Options=c,Labels={EaseIn="Ease In",EaseOut="Ease Out"},Config={"Aimbot","Mode","Type"}});e:AddGroup({Source=E,Option="Linear"}):AddSlider({Label="Linear Speed",Min=0.01,Max=1,Step=0.01,Config={"Aimbot","Mode","Speed"}});e:AddGroup({Source=E,Option="EaseIn"}):AddSlider({Label="Ease In Speed",Min=0.01,Max=1,Step=0.01,Config={"Aimbot","Mode","Speed"}});e:AddGroup({Source=E,Option="EaseOut"}):AddSlider({Label="Ease Out Speed",Min=0.01,Max=1,Step=0.01,Config={"Aimbot","Mode","Speed"}});e:AddGroup({Source=E,Option="AI"}):AddSlider({Label="AI Speed",Min=0.01,Max=1,Step=0.01,Config={"Aimbot","Mode","Speed"}});e:AddGroup({Source=E,Option="Spring"}):AddSlider({Label="Spring Speed",Min=0.01,Max=1,Step=0.01,Config={"Aimbot","Mode","Speed"}});do local g=e:AddGroup({Source=E,Option="Smoothlock"});g:AddSlider({Label="Smoothlock Speed",Min=0.01,Max=1,Step=0.01,Config={"Aimbot","Mode","Speed"}});local okG,errG=pcall(function()g:AddSlider({Label="Smoothlock Stickiness (%)",Min=0,Max=100,Step=1,Config={"Aimbot","Mode","Stickiness"}});end);if not okG then warn("[Smoothlock] stickiness slider failed: "..tostring(errG));end;end;do local g=e:AddGroup({Source=E,Option="Shakylock"});g:AddSlider({Label="Shaky Speed",Min=0.01,Max=1,Step=0.01,Config={"Aimbot","Mode","Speed"}});local okS,errS=pcall(function()g:AddSlider({Label="Shake Amount (px)",Min=0,Max=40,Step=0.5,Config={"Aimbot","Mode","Shake"}});end);if not okS then warn("[Shakylock] shake slider failed: "..tostring(errS));end;end;e:AddToggle({Label="Attack Monsters",Height=24,Tooltip="Also aim at the tower monsters (Aimbot and Silent Aim both).",Config={"Aimbot","TargetMonsters"}});end;local function I(N)local P=N:AddToggle({Label="Enable Target Lock",Config={"Aimbot","TargetLock","Enabled"}});local a=N:AddKeybind({Row=P.Row,Modes={"Tap"},Default={Key="None",Mode="Tap"},InKeybindList=true,ListLabel="Target Lock",ConfigMap={Key={"Aimbot","TargetLock","Bind"},ShowInList={"Aimbot","TargetLock","BindShowInList"},Invisible={"Aimbot","TargetLock","BindInvisible"}}});a:SetFeatureEnabled(P.Value==true);P:Connect(P.ValueChanged,function(e)a:SetFeatureEnabled(e==true);end);N:AddGroup({Source=P}):AddDropdown({Label="Lock Mode",Options={"ToggleLock","AutoLock","ManualOnly"},Labels={ToggleLock="Toggle Lock",AutoLock="Auto Lock",ManualOnly="Manual Only"},Config={"Aimbot","TargetLock","Mode"}});end;return function(N,P)local a,e=N:AddSection({Title="Activation",Side="left"}),N:AddSection({Title="Target Lock",Side="right"});if P.PinHint~=nil then a:AddLabel({Label=P.PinHint});end;l(a,P.ActivationConditions);I(e);return W(N,"Aimbot",P);end;end
 tbl17.h7 = function()
 local h7 = tbl17.cache.h7
 if not h7 then
@@ -53060,7 +53408,7 @@ return h9.c
 end
 end
 do
-local function fn35() tbl17 .aF(); tbl17 .aE();local I,W,N,P,a= tbl17 .dX(), tbl17 .h2(), tbl17 .h6(), tbl17 .h3(), tbl17 .a7();return function(l,e)local c,E=e.ActivationConditions,e.TargetConditions;local p,T,t,x,S=c.Options,c.Labels,E.Options,E.Labels,l:AddSection({Title="Triggerbot",Side="left"});if e.PinHint~=nil then S:AddLabel({Label=e.PinHint});end;N(S,"Enable Triggerbot",{"Always","Toggle","Hold"},{"Triggerbot"},true);S:AddMultiDropdown({Label="Activation Rules",Options=P(p),Default=I(a(p)),Labels=T,Config={"Triggerbot","ActivationConditions"}});S:AddMultiDropdown({Label="Target Filters",Options=P(t),Default=I(a(t)),Labels=x,Config={"Triggerbot","TargetConditions"}});S:AddSlider({Label="Reaction Delay (s)",Min=0,Max=2,Step=0.01,Config={"Triggerbot","ReactionTime"}});S:AddSlider({Label="Release Delay (s)",Min=0,Max=2,Step=0.01,Config={"Triggerbot","ReleaseTime"}});return(W(S,"Triggerbot",e.TargetHitboxes));end;end
+local function fn35() tbl17 .aF(); tbl17 .aE();local I,W,N,P,a= tbl17 .dX(), tbl17 .h2(), tbl17 .h6(), tbl17 .h3(), tbl17 .a7();return function(l,e)local c,E=e.ActivationConditions,e.TargetConditions;local p,T,t,x,S=c.Options,c.Labels,E.Options,E.Labels,l:AddSection({Title="Triggerbot",Side="left"});if e.PinHint~=nil then S:AddLabel({Label=e.PinHint});end;N(S,"Enable Triggerbot",{"Always","Toggle","Hold"},{"Triggerbot"},true);S:AddToggle({Label="Mobile shoot button",Tooltip="Blue held visual for continuous fire; 0.5-second feedback per single shot.",Config={"Triggerbot","MobileShootButton"}});S:AddButton({Label="Select shoot button",Tooltip="If automatic detection misses the button, press this then tap the game's shoot button once.",OnClick=function() local indicator=K.MobileShootIndicator.Current;if indicator then indicator:BeginPick();end;end});S:AddToggle({Label="Attack Monsters",Tooltip="Also fire when the crosshair is on a valid tower monster/NPC. Independent of Aimbot.",Config={"Triggerbot","TargetMonsters"}});S:AddMultiDropdown({Label="Activation Rules",Options=P(p),Default=I(a(p)),Labels=T,Config={"Triggerbot","ActivationConditions"}});S:AddMultiDropdown({Label="Target Filters",Options=P(t),Default=I(a(t)),Labels=x,Config={"Triggerbot","TargetConditions"}});S:AddSlider({Label="Reaction Delay (s)",Min=0,Max=2,Step=0.01,Config={"Triggerbot","ReactionTime"}});S:AddSlider({Label="Release Delay (s)",Min=0,Max=2,Step=0.01,Config={"Triggerbot","ReleaseTime"}});return(W(S,"Triggerbot",e.TargetHitboxes));end;end
 tbl17.ia = function()
 local ia = tbl17.cache.ia
 if not ia then
@@ -53119,7 +53467,7 @@ return ie.c
 end
 end
 do
-local function fn35() tbl17 .aE();local I= tbl17 .h6();local function l(W)I(W,"Enable Ragebot",{"Always","Toggle","Hold"},{"Ragebot"},true);local style=W:AddDropdown({Label="Ragebot Style",Tooltip="KH: Kicia's own ragebot. UE: the Unnamed Enhancements ragebot (void spam, backstab, gun and light attack). Picking UE hides the KH settings. Careful: the LY hub's own ragebot in its Careful mode (its own targeting, teleport attack, evasion and reloads). Careful Settings, Weapon Strategy and Target HUD apply to it. Ragebot v2: a separate standalone targeting, auto-shoot, prediction and void-hide system ported in from another script; picking it hides every other Ragebot setting and shows only its own. Frie Rage: another standalone style with its own target-priority (closest/lowest health/furthest), evasive desync jitter, and hit-part jitter; also hides every other Ragebot setting and shows only its own.",Options={"Original","UE","Careful","RagebotV2","FrieRage","AuroraRage"},Labels={Original="KH",UE="UE",Careful="Careful",RagebotV2="Ragebot v2",FrieRage="Frie Rage",AuroraRage="Aurora Rage"},Config={"Ragebot","KnifeMode"}});W:AddToggle({Label="Prioritize Hackers",Config={"Ragebot","PrioritizeHackers"}});W:AddToggle({Label="Evade When Target Hacking",Config={"Ragebot","EvadeWhenHacking"}});W:AddButton({Label="Clear Hacker Tags",OnClick=function()local d=K.HackerDetector;local ok,n=pcall(function()return d and d:ClearTags() or nil;end);local text=(not ok or n==nil) and "Hacker detector is not ready" or string.format("Cleared %d hacker tag(s)",n);pcall(function()tbl17.aB().get():Notify(text);end);end});return style;end;local function kf(W)W:AddToggle({Label="Detect Knife",Config={"Ragebot","DetectKnife"}});W:AddSlider({Label="Stability",Min=0,Max=1.5,Step=0.001,Config={"Ragebot","Stability"}});W:AddSlider({Label="Shoot Frames",Min=1,Max=5,Config={"Ragebot","ShootFrames"}});end;local function cf(W)W:AddToggle({Label="Evade Between Shots",Tooltip="Slow weapons (shotgun, sniper, knife): evade in the gaps instead of standing on the target",Config={"Ragebot","Careful","EvadeBetweenShots"}});W:AddSlider({Label="Attack Prep",Tooltip="Hold the teleported position this long before the first packet of an attack",Min=0,Max=0.6,Step=0.01,Suffix="s",Config={"Ragebot","Careful","AttackPrep"}});W:AddSlider({Label="Primary Fire Rate",Tooltip="Shots per second (max 30)",Min=1,Max=30,Step=1,Suffix="/s",Config={"Ragebot","Careful","PrimaryRate"}});W:AddSlider({Label="Secondary Fire Rate",Tooltip="Shots per second (max 30)",Min=1,Max=30,Step=1,Suffix="/s",Config={"Ragebot","Careful","SecondaryRate"}});W:AddToggle({Label="Attack After Enemy",Tooltip="Only shoot an enemy in the gap right after it fired or swung, or while its weapon cools down or reloads",Config={"Ragebot","Careful","RetaliateOnly"}});W:AddSlider({Label="Gap Window",Tooltip="How long after its shot or swing an enemy can still be shot (its weapon cooldown or reload also counts)",Min=0.5,Max=5,Step=0.1,Suffix="s",Config={"Ragebot","Careful","RetaliateWindow"}});end;local function uf(W)W:AddToggle({Label="Never Void",Tooltip="Never hide in the void (UE style): no hide phase, and none while reloading, swapping, without a target or between knife stabs. You stay where you are.",Config={"Ragebot","UE","NoVoid"}});W:AddToggle({Label="Void Spam",Tooltip="Hide in the void between attack bursts (UE void spam). Used by the gun and the light attack, not by the backstab.",Config={"Ragebot","UE","VoidSpam"}});W:AddSlider({Label="Void Spam Attack",Tooltip="the amount of time attacking before hiding again (UE adds 0.1 s on top)",Min=0.01,Max=1,Step=0.01,Suffix="s",Config={"Ragebot","UE","AttackTime"}});W:AddSlider({Label="Void Spam Hide",Tooltip="how long it stays in void for",Min=0.01,Max=1,Step=0.01,Suffix="s",Config={"Ragebot","UE","HideTime"}});W:AddSlider({Label="Shoot Attempts",Tooltip="how many times it will try to fire your weapon (UE: ragebot_shoot_attempts)",Min=1,Max=2,Step=1,Config={"Ragebot","UE","ShootAttempts"}});W:AddDropdown({Label="Knife Attack",Tooltip="Heavy Backstab = UE attack mode knife. Light Attack = UE attack mode melee (fast light attacks with the knife).",Options={"Heavy","Light"},Labels={Heavy="Heavy Backstab",Light="Light Attack"},Config={"Ragebot","UE","KnifeAttack"}});end;local function I(W)local N={"Primary","Secondary","Melee"};for P,P in N,nil,nil do W:AddToggle({Label=string.format("%s Enabled",tostring(P)),Config={"Ragebot","Weapons","Enabled",P}});end;W:AddOrderedList({Label="Weapon Priority",Items=N,Default=N,Config={"Ragebot","Weapons","Priority"}});W:AddDropdown({Label="On Empty",Options={"Reload","Swap","SwapOrReload"},Labels={SwapOrReload="Swap or Reload"},Config={"Ragebot","Weapons","OnEmpty"}});end;local function W(N,P)local a=N:AddGroup({Source=P,Option="ProjectileBreaker"});a:AddRangeSlider({Label="Forward Depth",Min=0,Max=10,Step=0.1,Config={"Ragebot","Evasion","ProjectileBreaker","DepthForward"}});a:AddSlider({Label="Forward Frequency",Min=0,Max=20,Step=0.1,Config={"Ragebot","Evasion","ProjectileBreaker","DepthForwardFrequency"}});a:AddRangeSlider({Label="Upward Depth",Min=0,Max=10,Step=0.1,Config={"Ragebot","Evasion","ProjectileBreaker","DepthUp"}});a:AddSlider({Label="Upward Frequency",Min=0,Max=20,Step=0.1,Config={"Ragebot","Evasion","ProjectileBreaker","DepthUpFrequency"}});a:AddSlider({Label="Reposition Interval (s)",Min=0.05,Max=2,Step=0.01,Config={"Ragebot","Evasion","ProjectileBreaker","RepositionInterval"}});a:AddToggle({Label="Fallback Character Origin",Config={"Ragebot","Evasion","ProjectileBreaker","FallbackAnchorFromCharacter"}});a:AddSlider({Label="Fallback Radius",Min=5,Max=100000000,Config={"Ragebot","Evasion","ProjectileBreaker","FallbackBaseRadius"}});a:AddSlider({Label="Fallback Random Factor",Min=0,Max=1,Step=0.1,Config={"Ragebot","Evasion","ProjectileBreaker","FallbackRadiusRandomFactor"}});end;local function N(P)local a=P:AddDropdown({Label="Evasion Mode",Options={"Off","Random","Translocate","ProjectileBreaker"},Labels={ProjectileBreaker="Projectile Breaker"},Config={"Ragebot","Evasion","Mode"}});local e=P:AddGroup({Source=a,Option="Random"});e:AddToggle({Label="Character Origin",Config={"Ragebot","Evasion","Random","AnchorFromCharacter"}});e:AddSlider({Label="Base Radius",Min=5,Max=100000000,Config={"Ragebot","Evasion","Random","BaseRadius"}});e:AddSlider({Label="Random Factor",Min=0,Max=1,Step=0.1,Config={"Ragebot","Evasion","Random","RadiusRandomFactor"}});P:AddGroup({Source=a,Option="Translocate"}):AddSlider({Label="Offset",Min=-5,Max=5,Step=0.1,Config={"Ragebot","Evasion","Translocate","Offset"}});W(P,a);end;local function H(P)P:AddToggle({Label="Target HUD",Config={"Ragebot","TargetHud","Enabled"}});P:AddSlider({Label="Scale (%)",Min=50,Max=200,Config={"Ragebot","TargetHud","Scale"}});P:AddSlider({Label="Item Scale (%)",Min=50,Max=200,Config={"Ragebot","TargetHud","ItemScale"}});P:AddSlider({Label="Offset X (%)",Min=0,Max=100,Config={"Ragebot","TargetHud","PosX"}});P:AddSlider({Label="Offset Y (%)",Min=0,Max=100,Config={"Ragebot","TargetHud","PosY"}});end;return function(W)local style=l(W:AddSection({Title="Activation",Side="left"}));local khSection=W:AddSection({Title="KH Settings",Side="left"});kf(khSection);local carefulSection=W:AddSection({Title="Careful Settings",Side="left"});cf(carefulSection);local ueSection=W:AddSection({Title="UE Settings",Side="left"});uf(ueSection);local weaponSection=W:AddSection({Title="Weapon Strategy",Side="left"});I(weaponSection);local evasionSection=W:AddSection({Title="Evasion",Side="right"});N(evasionSection);H(W:AddSection({Title="Target HUD",Side="right"}));local rb2Section=tbl17.rb2UI()(W);local frSection=tbl17.frUI()(W);local arSection=tbl17.arUI()(W);local function applyStyle()local picked=style.Value;local isUE=picked=="UE";local isCareful=picked=="Careful";local isRB2=picked=="RagebotV2";local isFR=picked=="FrieRage";local isAR=picked=="AuroraRage";khSection:SetVisible(not isUE and not isCareful and not isRB2 and not isFR and not isAR);evasionSection:SetVisible(not isUE and not isCareful and not isRB2 and not isFR and not isAR);ueSection:SetVisible(isUE);carefulSection:SetVisible(isCareful);if rb2Section then rb2Section:SetVisible(isRB2);end;if frSection then frSection:SetVisible(isFR);end;if arSection then arSection:SetVisible(isAR);end;end;applyStyle();pcall(function()style.ValueChanged:Connect(applyStyle);end);end;end
+local function fn35() tbl17 .aE();local I= tbl17 .h6();local function l(W)I(W,"Enable Ragebot",{"Always","Toggle","Hold"},{"Ragebot"},true);local style=W:AddDropdown({Label="Ragebot Style",Tooltip="KH: Kicia's own ragebot. UE: the Unnamed Enhancements ragebot (void spam, backstab, gun and light attack). Picking UE hides the KH settings. Careful: the LY hub's own ragebot in its Careful mode (its own targeting, teleport attack, evasion and reloads). Careful Settings, Weapon Strategy and Target HUD apply to it. Ragebot v2: a separate standalone targeting, auto-shoot, prediction and void-hide system ported in from another script; picking it hides every other Ragebot setting and shows only its own. ",Options={"Original","UE","Careful","RagebotV2","AuroraRage"},Labels={Original="KH",UE="UE",Careful="Careful",RagebotV2="Ragebot v2",AuroraRage="Aurora Rage"},Config={"Ragebot","KnifeMode"}});W:AddToggle({Label="Prioritize Hackers",Config={"Ragebot","PrioritizeHackers"}});W:AddToggle({Label="Evade When Target Hacking",Config={"Ragebot","EvadeWhenHacking"}});W:AddButton({Label="Clear Hacker Tags",OnClick=function()local d=K.HackerDetector;local ok,n=pcall(function()return d and d:ClearTags() or nil;end);local text=(not ok or n==nil) and "Hacker detector is not ready" or string.format("Cleared %d hacker tag(s)",n);pcall(function()tbl17.aB().get():Notify(text);end);end});return style;end;local function kf(W)W:AddToggle({Label="Detect Knife",Config={"Ragebot","DetectKnife"}});W:AddSlider({Label="Stability",Min=0,Max=1.5,Step=0.001,Config={"Ragebot","Stability"}});W:AddSlider({Label="Shoot Frames",Min=1,Max=5,Config={"Ragebot","ShootFrames"}});end;local function cf(W)W:AddToggle({Label="Evade Between Shots",Tooltip="Slow weapons (shotgun, sniper, knife): evade in the gaps instead of standing on the target",Config={"Ragebot","Careful","EvadeBetweenShots"}});W:AddSlider({Label="Attack Prep",Tooltip="Hold the teleported position this long before the first packet of an attack",Min=0,Max=0.6,Step=0.01,Suffix="s",Config={"Ragebot","Careful","AttackPrep"}});W:AddSlider({Label="Primary Fire Rate",Tooltip="Shots per second (max 30)",Min=1,Max=30,Step=1,Suffix="/s",Config={"Ragebot","Careful","PrimaryRate"}});W:AddSlider({Label="Secondary Fire Rate",Tooltip="Shots per second (max 30)",Min=1,Max=30,Step=1,Suffix="/s",Config={"Ragebot","Careful","SecondaryRate"}});W:AddToggle({Label="Attack After Enemy",Tooltip="Only shoot an enemy in the gap right after it fired or swung, or while its weapon cools down or reloads",Config={"Ragebot","Careful","RetaliateOnly"}});W:AddSlider({Label="Gap Window",Tooltip="How long after its shot or swing an enemy can still be shot (its weapon cooldown or reload also counts)",Min=0.5,Max=5,Step=0.1,Suffix="s",Config={"Ragebot","Careful","RetaliateWindow"}});end;local function uf(W)W:AddToggle({Label="Never Void",Tooltip="Never hide in the void (UE style): no hide phase, and none while reloading, swapping, without a target or between knife stabs. You stay where you are.",Config={"Ragebot","UE","NoVoid"}});W:AddToggle({Label="Void Spam",Tooltip="Hide in the void between attack bursts (UE void spam). Used by the gun and the light attack, not by the backstab.",Config={"Ragebot","UE","VoidSpam"}});W:AddSlider({Label="Void Spam Attack",Tooltip="the amount of time attacking before hiding again (UE adds 0.1 s on top)",Min=0.01,Max=1,Step=0.01,Suffix="s",Config={"Ragebot","UE","AttackTime"}});W:AddSlider({Label="Void Spam Hide",Tooltip="how long it stays in void for",Min=0.01,Max=1,Step=0.01,Suffix="s",Config={"Ragebot","UE","HideTime"}});W:AddSlider({Label="Shoot Attempts",Tooltip="how many times it will try to fire your weapon (UE: ragebot_shoot_attempts)",Min=1,Max=2,Step=1,Config={"Ragebot","UE","ShootAttempts"}});W:AddDropdown({Label="Knife Attack",Tooltip="Heavy Backstab = UE attack mode knife. Light Attack = UE attack mode melee (fast light attacks with the knife).",Options={"Heavy","Light"},Labels={Heavy="Heavy Backstab",Light="Light Attack"},Config={"Ragebot","UE","KnifeAttack"}});end;local function I(W)local N={"Primary","Secondary","Melee"};for P,P in N,nil,nil do W:AddToggle({Label=string.format("%s Enabled",tostring(P)),Config={"Ragebot","Weapons","Enabled",P}});end;W:AddOrderedList({Label="Weapon Priority",Items=N,Default=N,Config={"Ragebot","Weapons","Priority"}});W:AddDropdown({Label="On Empty",Options={"Reload","Swap","SwapOrReload"},Labels={SwapOrReload="Swap or Reload"},Config={"Ragebot","Weapons","OnEmpty"}});end;local function W(N,P)local a=N:AddGroup({Source=P,Option="ProjectileBreaker"});a:AddRangeSlider({Label="Forward Depth",Min=0,Max=10,Step=0.1,Config={"Ragebot","Evasion","ProjectileBreaker","DepthForward"}});a:AddSlider({Label="Forward Frequency",Min=0,Max=20,Step=0.1,Config={"Ragebot","Evasion","ProjectileBreaker","DepthForwardFrequency"}});a:AddRangeSlider({Label="Upward Depth",Min=0,Max=10,Step=0.1,Config={"Ragebot","Evasion","ProjectileBreaker","DepthUp"}});a:AddSlider({Label="Upward Frequency",Min=0,Max=20,Step=0.1,Config={"Ragebot","Evasion","ProjectileBreaker","DepthUpFrequency"}});a:AddSlider({Label="Reposition Interval (s)",Min=0.05,Max=2,Step=0.01,Config={"Ragebot","Evasion","ProjectileBreaker","RepositionInterval"}});a:AddToggle({Label="Fallback Character Origin",Config={"Ragebot","Evasion","ProjectileBreaker","FallbackAnchorFromCharacter"}});a:AddSlider({Label="Fallback Radius",Min=5,Max=100000000,Config={"Ragebot","Evasion","ProjectileBreaker","FallbackBaseRadius"}});a:AddSlider({Label="Fallback Random Factor",Min=0,Max=1,Step=0.1,Config={"Ragebot","Evasion","ProjectileBreaker","FallbackRadiusRandomFactor"}});end;local function N(P)local a=P:AddDropdown({Label="Evasion Mode",Options={"Off","Random","Translocate","ProjectileBreaker"},Labels={ProjectileBreaker="Projectile Breaker"},Config={"Ragebot","Evasion","Mode"}});local e=P:AddGroup({Source=a,Option="Random"});e:AddToggle({Label="Character Origin",Config={"Ragebot","Evasion","Random","AnchorFromCharacter"}});e:AddSlider({Label="Base Radius",Min=5,Max=100000000,Config={"Ragebot","Evasion","Random","BaseRadius"}});e:AddSlider({Label="Random Factor",Min=0,Max=1,Step=0.1,Config={"Ragebot","Evasion","Random","RadiusRandomFactor"}});P:AddGroup({Source=a,Option="Translocate"}):AddSlider({Label="Offset",Min=-5,Max=5,Step=0.1,Config={"Ragebot","Evasion","Translocate","Offset"}});W(P,a);end;local function H(P)P:AddToggle({Label="Target HUD",Config={"Ragebot","TargetHud","Enabled"}});P:AddSlider({Label="Scale (%)",Min=50,Max=200,Config={"Ragebot","TargetHud","Scale"}});P:AddSlider({Label="Item Scale (%)",Min=50,Max=200,Config={"Ragebot","TargetHud","ItemScale"}});P:AddSlider({Label="Offset X (%)",Min=0,Max=100,Config={"Ragebot","TargetHud","PosX"}});P:AddSlider({Label="Offset Y (%)",Min=0,Max=100,Config={"Ragebot","TargetHud","PosY"}});end;return function(W)local style=l(W:AddSection({Title="Activation",Side="left"}));local khSection=W:AddSection({Title="KH Settings",Side="left"});kf(khSection);local carefulSection=W:AddSection({Title="Careful Settings",Side="left"});cf(carefulSection);local ueSection=W:AddSection({Title="UE Settings",Side="left"});uf(ueSection);local weaponSection=W:AddSection({Title="Weapon Strategy",Side="left"});I(weaponSection);local evasionSection=W:AddSection({Title="Evasion",Side="right"});N(evasionSection);H(W:AddSection({Title="Target HUD",Side="right"}));local rb2Section=tbl17.rb2UI()(W);local frSection=tbl17.frUI()(W);local arSection=tbl17.arUI()(W);local function applyStyle()local picked=style.Value;local isUE=picked=="UE";local isCareful=picked=="Careful";local isRB2=picked=="RagebotV2";local isFR=picked=="FrieRage";local isAR=picked=="AuroraRage";khSection:SetVisible(not isUE and not isCareful and not isRB2 and not isFR and not isAR);evasionSection:SetVisible(not isUE and not isCareful and not isRB2 and not isFR and not isAR);ueSection:SetVisible(isUE);carefulSection:SetVisible(isCareful);if rb2Section then rb2Section:SetVisible(isRB2);end;if frSection then frSection:SetVisible(isFR);end;if arSection then arSection:SetVisible(isAR);end;end;applyStyle();pcall(function()style.ValueChanged:Connect(applyStyle);end);end;end
 tbl17.ih = function()
 local ih = tbl17.cache.ih
 if not ih then
@@ -54658,13 +55006,38 @@ end
 blurOff = function()
 blur.on = false
 blur.token = blur.token + 1
+local my = blur.token
 if blur.conn then blur.conn:Disconnect(); blur.conn = nil end
-for inst, t in pairs(blur.orig) do
+local orig = blur.orig
+local assetMap = {}
+for rule, asset in pairs(blur.assets) do assetMap[asset] = "rbxassetid://" .. rule.ids[1] end
+blur.orig = setmetatable({}, { __mode = "k" })
+blur.assets = {}
+for inst, t in pairs(orig) do
 for prop, box in pairs(t) do
 pcall(function() inst[prop] = box[1] end)
 end
 end
-blur.orig = setmetatable({}, { __mode = "k" })
+task.spawn(function()
+for _ = 1, 2 do
+if blur.token ~= my then return end
+local list = workspace:GetDescendants()
+for i, inst in ipairs(list) do
+if blur.token ~= my then return end
+local props = blurProps[inst.ClassName]
+if props then
+for _, prop in ipairs(props) do
+local ok, cur = pcall(function() return inst[prop] end)
+if ok and assetMap[cur] then
+pcall(function() inst[prop] = assetMap[cur] end)
+end
+end
+end
+if i % 250 == 0 then task.wait() end
+end
+task.wait(0.5)
+end
+end)
 end
 blurOn = function()
 if blur.on then return end
@@ -56195,6 +56568,9 @@ end
 end
 head = head or model:FindFirstChild("Head") or model:FindFirstChild("UpperTorso") or body
 body = body or model:FindFirstChild("UpperTorso") or model:FindFirstChild("Torso") or head
+local root = v102(entity, "RootPart")
+head = head or body or root
+body = body or head or root
 return head, body
 end
 local function monsterValid(entity)
@@ -56228,12 +56604,22 @@ end
 local record = monsterRecords[model]
 if record ~= nil and record.Entity == entity then
 local aliveState = record.AliveState
-local humanoid = aliveState.Humanoid
+local humanoid = v102(entity, "Humanoid")
+local head, body = monsterHitboxes(entity, model)
+aliveState.Humanoid = humanoid
+aliveState.RootPart = rootPart
+aliveState.HitboxHead = head
+aliveState.HitboxBody = body
+local parts = aliveState.TargetPartsByName
+parts.HitboxHead, parts.HitboxHeadSmall = head, head
+parts.HitboxBody, parts.HitboxBodySmall = body, body
 if humanoid ~= nil then
 aliveState.Health = humanoid.Health
 aliveState.MaxHealth = humanoid.MaxHealth
 end
+aliveState.Velocity = rootPart.AssemblyLinearVelocity or Vector3.zero
 aliveState.Alive = monsterValid(entity)
+record.FighterState.EnvironmentId = model:GetAttribute("EnvironmentID")
 return record
 end
 local humanoid = v102(entity, "Humanoid")
@@ -56322,6 +56708,16 @@ return out
 end
 return {
 AppendStates = appendMonsterStates,
+-- Locked monsters must be revalidated even when SelectBest is not called.
+IsValidState = function(state, fighters)
+if not state or not state.IsMonster or not monsterValid(state.Inner) then return false end
+local enemies, environmentId = sweepContext(fighters)
+if enemies == nil or not inOurArena(state.Inner, environmentId) then return false end
+local model = v102(state.Inner, "Model")
+if enemies[model] ~= state.Inner then return false end
+local record = monsterRecord(state.Inner)
+return record ~= nil and record.FighterState == state and record.AliveState.Alive
+end,
 }
 end
 tbl17.MT = function()
@@ -63296,7 +63692,6 @@ end
 local v190 = v147:Add(v144.new())
 K.NebulaInst = v147:Add(tbl17.nbc().new())
 K.RageV2Inst = v147:Add(tbl17.rb2core().new())
-K.FrieRageInst = v147:Add(tbl17.frcore().new())
 K.AuroraRageInst = v147:Add(tbl17.arcore().new())
 K.HyperSlideInst = v147:Add(tbl17.hscore().new())
 K.AuraInst = v147:Add(tbl17.auracore().new())
@@ -63487,31 +63882,58 @@ end
 controller:SetServerCFrame(CFrame.new(clientCFrame.Position - Vector3.new(0, math.clamp(settings.Speed or 5, 5, 15), 0)) * ueUndergroundPose)
 K.UndergroundDebug = "applied"
 end
+do
+local profAcc, profMax, profFrames, profT0 = {}, {}, 0, os.clock()
+local function timed(name, f, a, b, c)
+if K.Env.Profile ~= true then return f(a, b, c) end
+local c0 = os.clock()
+local r = f(a, b, c)
+local d = os.clock() - c0
+profAcc[name] = (profAcc[name] or 0) + d
+if d > (profMax[name] or 0) then profMax[name] = d end
+return r
+end
 v239:SetHeartbeat(function(arg2)
-v199:HeartbeatUpdate()
-v190:Update(arg2)
-if K.NebulaInst then K.NebulaInst:Update(arg2) end
-if K.RageV2Inst then K.RageV2Inst:Update(arg2) end
-if K.FrieRageInst then K.FrieRageInst:Update(arg2) end
-if K.AuroraRageInst then K.AuroraRageInst:Update(arg2) end
-if K.HyperSlideInst then K.HyperSlideInst:Update(arg2) end
-if K.AuraInst then K.AuraInst:Update(arg2) end
-if K.MagicBulletsInst then K.MagicBulletsInst:Update(arg2) end
+timed("v199.HeartbeatUpdate", v199.HeartbeatUpdate, v199)
+timed("v190", v190.Update, v190, arg2)
+if K.NebulaInst then timed("Nebula", K.NebulaInst.Update, K.NebulaInst, arg2) end
+if K.RageV2Inst then timed("RageV2", K.RageV2Inst.Update, K.RageV2Inst, arg2) end
+if K.AuroraRageInst then timed("AuroraRage", K.AuroraRageInst.Update, K.AuroraRageInst, arg2) end
+if K.HyperSlideInst then timed("HyperSlide", K.HyperSlideInst.Update, K.HyperSlideInst, arg2) end
+if K.AuraInst then timed("Aura", K.AuraInst.Update, K.AuraInst, arg2) end
+if K.MagicBulletsInst then timed("MagicBullets", K.MagicBulletsInst.Update, K.MagicBulletsInst, arg2) end
 if v225 then
-v225:Update(arg2)
+timed("v225", v225.Update, v225, arg2)
 end
-v229:Update()
+timed("v229", v229.Update, v229)
 if v227 then
-v227:Update(arg2)
+timed("v227", v227.Update, v227, arg2)
 end
-applyUnderground(arg2)
-v228:Update(arg2)
-v219:Update(arg2)
-v232:Update()
-v233:Update()
-pcall(v198.Update, v198, arg2)
-v199:FlushViewAngles()
+timed("underground", applyUnderground, arg2)
+timed("v228", v228.Update, v228, arg2)
+timed("SilentAim(v219)", v219.Update, v219, arg2)
+timed("v232", v232.Update, v232)
+timed("v233", v233.Update, v233)
+timed("v198", pcall, v198.Update, v198, arg2)
+timed("v199.FlushViewAngles", v199.FlushViewAngles, v199)
+if K.Env.Profile == true then
+profFrames = profFrames + 1
+if os.clock() - profT0 >= 10 then
+local rows = {}
+for name, total in pairs(profAcc) do
+rows[#rows + 1] = { name = name, avg = total / profFrames * 1000, max = (profMax[name] or 0) * 1000 }
+end
+table.sort(rows, function(x, y) return x.avg > y.avg end)
+local out = { string.format("[Profile] %d frames in 10s, per-frame cost in ms (avg / worst):", profFrames) }
+for i = 1, math.min(8, #rows) do
+out[#out + 1] = string.format("  %-22s %.3f / %.3f", rows[i].name, rows[i].avg, rows[i].max)
+end
+print(table.concat(out, "\n"))
+profAcc, profMax, profFrames, profT0 = {}, {}, 0, os.clock()
+end
+end
 end)
+end
 v239:Start()
 v186({
 Cosmetics = v237,
