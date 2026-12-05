@@ -1,6 +1,35 @@
-local K = { connections = {}, cleanups = {}, destroyed = false, Env = { SNL_LOGO_IMAGE = "", __SNL_T0 = os.clock() } }
+local K = { connections = {}, cleanups = {}, destroyed = false, Env = { SNL_LOGO_IMAGE = "", __SNL_T0 = os.clock(), LoadingGuiNames = {}, LoadWaitMax = 1 } }
 if not game:IsLoaded() then game.Loaded:Wait() end
-K.Build = "Oahtware 2026-11-24: Magic Bullets section built on the Silent Aim grid (mobile fix)"
+do
+local deadline = os.clock() + (tonumber(K.Env.LoadWaitMax) or 1)
+local plrs = game:GetService("Players")
+local lp = plrs.LocalPlayer
+while not lp and os.clock() < deadline do
+task.wait(0.1)
+lp = plrs.LocalPlayer
+end
+local pg = lp and lp:FindFirstChild("PlayerGui")
+local function loadingVisible()
+if not pg then return false end
+for _, gui in ipairs(pg:GetChildren()) do
+if gui:IsA("ScreenGui") and gui.Enabled then
+if string.find(string.lower(gui.Name), "load", 1, true) then return true end
+for _, exact in ipairs(K.Env.LoadingGuiNames) do
+if gui.Name == exact then return true end
+end
+end
+end
+return false
+end
+local function ready()
+if lp and not pg then pg = lp:FindFirstChild("PlayerGui") end
+return lp ~= nil and pg ~= nil and lp.Character ~= nil and workspace.CurrentCamera ~= nil and not loadingVisible()
+end
+while not ready() and os.clock() < deadline do
+task.wait(0.1)
+end
+end
+K.Build = "Oahtware 2026-12-04c: Shakylock, Blurry Textures rule, MB1/MB2 keybind fix, 1s load wait"
 warn("[Kicia Rebuild] build " .. K.Build)
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -16598,7 +16627,7 @@ BindInvisible = false,
 },
 SwitchDelay = v86[186],
 ReactionTime = v86[186],
-Mode = { Type = "Linear", Speed = 0.1, Stickiness = 100 },
+Mode = { Type = "Linear", Speed = 0.1, Stickiness = 100, Shake = 6 },
 }
 local fov = { Radius = 150 }
 local circle = {
@@ -18288,7 +18317,11 @@ M.start = function()
 if M._driver then
 return
 end
-M._driver = RunService.Heartbeat:Connect(function()
+local driverAcc = 0
+M._driver = RunService.Heartbeat:Connect(function(dt)
+driverAcc = driverAcc + dt
+if driverAcc < 0.1 then return end
+driverAcc = 0
 pcall(syncFromStore)
 pcall(applyEdges)
 end)
@@ -20023,7 +20056,7 @@ return c.c
 end
 end
 do
-local function fn35() tbl17 .ba();return{Lighting={Enabled=false,Ambient={Enabled=false,Indoor=Color3.new(0.231373,0.796078,1),Outdoor=Color3.new(0.003922,0.4,0.545098)},ClockTime={Enabled=false,Value=12},Brightness={Enabled=false,Value=2},ColorShift={Enabled=false,Top=Color3.fromRGB(100,160,255),Bottom=Color3.fromRGB(20,40,90)},EnvironmentDiffuseScale={Enabled=false,Value=0},EnvironmentSpecularScale={Enabled=false,Value=0},ExposureCompensation={Enabled=false,Value=0},Fog={Enabled=false,Color=Color3.fromRGB(192,192,192),Start=0,End=100000},GeographicLatitude={Enabled=false,Value=41.733},DisableGlobalShadows=false,ShadowSoftness={Enabled=false,Value=0.5},LightingStyle={Enabled=false,Value="Realistic"},ShadowColor={Enabled=false,Value=Color3.new(0.7,0.7,0.72)},PrioritizeLightingQuality=false},Skybox={Enabled=false,Preset=""},Bloom={Enabled=false,Intensity=0.4,Size=24,Threshold=0.95},ColorCorrection={Enabled=false,TintColor=Color3.new(1,1,1),Saturation=0,Brightness=0,Contrast=0},ColorGrading={Enabled=false,TonemapperPreset="Default"},DepthOfField={Enabled=false,FarIntensity=0.75,FocusDistance=0.05,InFocusRadius=10,NearIntensity=0.75},SunRays={Enabled=false,Intensity=0.25,Spread=1},Atmosphere={Enabled=false,Color=Color3.new(0.7843,0.6667,0.4235),Decay=Color3.new(0.3608,0.2353,0.0549),Density=0.395,Offset=0,Glare=0,Haze=0},MotionBlur={Enabled=false,Intensity=10,Sensitivity=1},Weather={Enabled=false,Preset="Snow",Intensity=1,Rate=1,Height=45,Color=Color3.fromRGB(255,255,255),Lightning={Enabled=false,Color=ColorSequence.new(Color3.fromRGB(214,230,255)),Interval=2,Distance=80,Height=220,Thickness=4,Jaggedness=7,Branches=12,Flash=8,Sparks={Enabled=true,Color=ColorSequence.new(Color3.fromRGB(238,246,255)),Count=18,Thickness=2.2,Distance=22,Speed=22,Jaggedness=4},Explosion={Enabled=true,Size=0.45,Bolts=14,Color=ColorSequence.new(Color3.fromRGB(150,200,255))},Sound={Enabled=true,Volume=1,Delay=true,SoundId=""}},Wind={Strength=0,Angle=0},Speed=1,Glow=0.6,Size=1,Spread=25},Ambience={Enabled=false,Sound="",CustomSound="",Volume=1},GothTex={Enabled=false,Target="Map",Id="",Material="None",Plain=false,Thumb=false},GothSky={Enabled=false,Src="",Thumb=false}};end
+local function fn35() tbl17 .ba();return{Lighting={Enabled=false,Ambient={Enabled=false,Indoor=Color3.new(0.231373,0.796078,1),Outdoor=Color3.new(0.003922,0.4,0.545098)},ClockTime={Enabled=false,Value=12},Brightness={Enabled=false,Value=2},ColorShift={Enabled=false,Top=Color3.fromRGB(100,160,255),Bottom=Color3.fromRGB(20,40,90)},EnvironmentDiffuseScale={Enabled=false,Value=0},EnvironmentSpecularScale={Enabled=false,Value=0},ExposureCompensation={Enabled=false,Value=0},Fog={Enabled=false,Color=Color3.fromRGB(192,192,192),Start=0,End=100000},GeographicLatitude={Enabled=false,Value=41.733},DisableGlobalShadows=false,ShadowSoftness={Enabled=false,Value=0.5},LightingStyle={Enabled=false,Value="Realistic"},ShadowColor={Enabled=false,Value=Color3.new(0.7,0.7,0.72)},PrioritizeLightingQuality=false},Skybox={Enabled=false,Preset=""},Bloom={Enabled=false,Intensity=0.4,Size=24,Threshold=0.95},ColorCorrection={Enabled=false,TintColor=Color3.new(1,1,1),Saturation=0,Brightness=0,Contrast=0},ColorGrading={Enabled=false,TonemapperPreset="Default"},DepthOfField={Enabled=false,FarIntensity=0.75,FocusDistance=0.05,InFocusRadius=10,NearIntensity=0.75},SunRays={Enabled=false,Intensity=0.25,Spread=1},Atmosphere={Enabled=false,Color=Color3.new(0.7843,0.6667,0.4235),Decay=Color3.new(0.3608,0.2353,0.0549),Density=0.395,Offset=0,Glare=0,Haze=0},MotionBlur={Enabled=false,Intensity=10,Sensitivity=1},Weather={Enabled=false,Preset="Snow",Intensity=1,Rate=1,Height=45,Color=Color3.fromRGB(255,255,255),Lightning={Enabled=false,Color=ColorSequence.new(Color3.fromRGB(214,230,255)),Interval=2,Distance=80,Height=220,Thickness=4,Jaggedness=7,Branches=12,Flash=8,Sparks={Enabled=true,Color=ColorSequence.new(Color3.fromRGB(238,246,255)),Count=18,Thickness=2.2,Distance=22,Speed=22,Jaggedness=4},Explosion={Enabled=true,Size=0.45,Bolts=14,Color=ColorSequence.new(Color3.fromRGB(150,200,255))},Sound={Enabled=true,Volume=1,Delay=true,SoundId=""}},Wind={Strength=0,Angle=0},Speed=1,Glow=0.6,Size=1,Spread=25},Ambience={Enabled=false,Sound="",CustomSound="",Volume=1},GothTex={Enabled=false,Target="Map",Id="",Material="None",Plain=false,Thumb=false,Blur=false},GothSky={Enabled=false,Src="",Thumb=false}};end
 tbl17.bl = function()
 local bl = tbl17.cache.bl
 if not bl then
@@ -24200,8 +24233,9 @@ index2._Linear = function(I,W,N)local P= compute (I._getAimOrigin(),W,N*10);if P
 index2._Ai = function(I,W,N,P)local a= compute2 (I._getAimOrigin(),W,N,P);if a~=nil then I._move(a.X,a.Y);end;end
 index2._Spring = function(l,I,W,N)local P=l._getAimOrigin();local a=l._spring:Compute(P,I,W,N);if a~=nil then l._move(a.X,a.Y);end;end
 index2._Smoothlock = function(l,I,W,N)local P=l._getAimOrigin();local a=I-P;if a.X~=a.X or a.Y~=a.Y then return;end;local e=(type(W)=="number" and W>0 and W<1)and W or 1/60;local c=math.max(0.01,tonumber(N)or 0.1)*60;local E=1-math.exp(-c*e);l._move(a.X*E,a.Y*E);end
+index2._Shakylock = function(l,I,W,N,S)local P=l._getAimOrigin();local t=os.clock();local m=math.max(0,tonumber(S)or 0);local ox=math.clamp(math.noise(t*7.3,0.5,0.11)*2*m,-m,m);local oy=math.clamp(math.noise(t*6.1,0.9,0.37)*2*m,-m,m);local a=I+Vector2.new(ox,oy)-P;if a.X~=a.X or a.Y~=a.Y then return;end;local e=(type(W)=="number" and W>0 and W<1)and W or 1/60;local c=math.max(0.01,tonumber(N)or 0.1)*60;local E=1-math.exp(-c*e);l._move(a.X*E,a.Y*E);end
 index2._SigmaMouse = function(l,I,W)local N=l._getAimOrigin();local P=l._sigma:Compute(N,I,W);if P~=nil then l._move(P.X,P.Y);end;end
-index2.Apply = function(l,I,W,N,P)if N.Type=="Lock"then l:_Lock(I);elseif N.Type=="Linear"then l:_Linear(I,N.Speed);elseif N.Type=="AI"then if P then l:_Ai(I,W,N.Speed);else l:_Linear(I,N.Speed);end;elseif N.Type=="Spring"then l:_Spring(I,W,N.Speed);elseif N.Type=="Smoothlock"then l:_Smoothlock(I,W,N.Speed);elseif N.Type=="SigmaMouse"then l:_SigmaMouse(I,W);end;end
+index2.Apply = function(l,I,W,N,P)if N.Type=="Lock" or N.Type=="Deathlock"then l:_Lock(I);elseif N.Type=="Linear"then l:_Linear(I,N.Speed);elseif N.Type=="AI"then if P then l:_Ai(I,W,N.Speed);else l:_Linear(I,N.Speed);end;elseif N.Type=="Spring"then l:_Spring(I,W,N.Speed);elseif N.Type=="Smoothlock"then l:_Smoothlock(I,W,N.Speed);elseif N.Type=="Shakylock"then l:_Shakylock(I,W,N.Speed,N.Shake);elseif N.Type=="SigmaMouse"then l:_SigmaMouse(I,W);end;end
 return index2
 end
 tbl17.cf = function()
@@ -27609,7 +27643,7 @@ end
 if arg.EnumType == Enum.KeyCode then
 return v86[34]
 end
-return arg.EnumType == Enum.KeyCode or arg.EnumType == Enum.UserInputType and arg == Enum.UserInputType.MouseButton1 and arg == Enum.UserInputType.MouseButton2 and arg == Enum.UserInputType.MouseButton3
+return arg.EnumType == Enum.KeyCode or (arg.EnumType == Enum.UserInputType and (arg == Enum.UserInputType.MouseButton1 or arg == Enum.UserInputType.MouseButton2 or arg == Enum.UserInputType.MouseButton3))
 end
 local function fn38(arg)
 return "CONFIGURATION/" .. table.concat(arg, "/")
@@ -27994,7 +28028,7 @@ end
 index2.SetBind = function(arg, bind)
 arg._bind = bind
 end
-index2.Select = function(l,I)local W=l._selection;if not(l._enabled or l._forceSticky)then l._lockRequested=false;return W:SelectBest(I);end;if l._lockRequested then l._lockRequested=false;local N,P=W:SelectBest(I);l._locked=N;return N,P;end;local N=l._locked;if N~=nil and not l._isLockable(N)then l._locked=nil;N=nil;end;if N~=nil then local P=W:SelectTarget(N,I);if P~=nil then return N,P;end;end;if l._mode=="ToggleLock" and not l._forceSticky then return W:SelectBest(I);elseif l._mode=="ManualOnly" and not l._forceSticky then return nil,nil;else local N,P=W:SelectBest(I);if N~=nil then l._locked=N;end;return N,P;end;end
+index2.Select = function(l,I)local W=l._selection;if not(l._enabled or l._forceSticky)then l._lockRequested=false;return W:SelectBest(I);end;if l._lockRequested then l._lockRequested=false;local N,P=W:SelectBest(I);l._locked=N;return N,P;end;local N=l._locked;if N~=nil and not l._isLockable(N)then l._locked=nil;N=nil;end;if N~=nil and l._forceDeath then W._targetProvider:PreScan();local P=W:_SelectTarget(workspace.CurrentCamera,N,true,nil);if P~=nil then return N,P;end;end;if N~=nil then local P=W:SelectTarget(N,I);if P~=nil then return N,P;end;end;if l._mode=="ToggleLock" and not l._forceSticky then return W:SelectBest(I);elseif l._mode=="ManualOnly" and not l._forceSticky then return nil,nil;else local N,P=W:SelectBest(I);if N~=nil then l._locked=N;end;return N,P;end;end
 index2.Destroy = function(arg)
 arg._inputEnded:Disconnect()
 end
@@ -28387,7 +28421,9 @@ if not arg._active or arg3 == nil or v130(arg3, arg4.ActivationConditions) then
 arg:_Reset()
 return
 end
-arg._targetLock._forceSticky = type(arg4.Mode) == "table" and arg4.Mode.Type == "Smoothlock"
+local lockType = type(arg4.Mode) == "table" and arg4.Mode.Type or nil
+arg._targetLock._forceSticky = lockType == "Smoothlock" or lockType == "Deathlock" or lockType == "Shakylock"
+arg._targetLock._forceDeath = lockType == "Deathlock"
 local v134, v135 = arg._targetLock:Select(arg._lastHitbox)
 if v134 == nil or v135 == nil then
 arg:_Reset()
@@ -28407,7 +28443,7 @@ end
 if not v117.isBlockedFor("Aimbot", 0) then
 v117.claim("Aimbot", v86[186])
 local aimPoint = v136 or arg._computeTargetPoint(workspace.CurrentCamera, v133(), v135)
-if arg._targetLock._forceSticky and aimPoint ~= nil then
+if lockType == "Smoothlock" and aimPoint ~= nil then
 local stick = tonumber(arg4.Mode.Stickiness) or 100
 if stick < 100 and arg._targetLock._locked ~= nil then
 local breakPx = workspace.CurrentCamera.ViewportSize.Y * (0.05 + 0.95 * math.max(0, stick) / 100)
@@ -52990,7 +53026,7 @@ return h6.c
 end
 end
 do
-local function fn35() tbl17 .aF(); tbl17 .aE();local I,W,N,P,a= tbl17 .dX(), tbl17 .h5(), tbl17 .h6(), tbl17 .h3(), tbl17 .a7();local function l(e,c)N(e,"Enable Aimbot",{"Always","Toggle","Hold"},{"Aimbot"},true);local N,E=c.Options,c.Labels;e:AddMultiDropdown({Label="Activation Rules",Options=P(N),Default=I(a(N)),Config={"Aimbot","ActivationConditions"},Labels=E});e:AddSlider({Label="Reaction Delay (s)",Min=0,Max=2,Step=0.01,Config={"Aimbot","ReactionTime"}});e:AddSlider({Label="Switch Delay (s)",Min=0,Max=2,Step=0.01,Config={"Aimbot","SwitchDelay"}});c={"Lock","Linear","Spring"};table.insert(c,3,"AI");table.insert(c,"Smoothlock");E=e:AddDropdown({Label="Aim Mode",Options=c,Config={"Aimbot","Mode","Type"}});e:AddGroup({Source=E,Option="Linear"}):AddSlider({Label="Linear Speed",Min=0.01,Max=1,Step=0.01,Config={"Aimbot","Mode","Speed"}});e:AddGroup({Source=E,Option="AI"}):AddSlider({Label="AI Speed",Min=0.01,Max=1,Step=0.01,Config={"Aimbot","Mode","Speed"}});e:AddGroup({Source=E,Option="Spring"}):AddSlider({Label="Spring Speed",Min=0.01,Max=1,Step=0.01,Config={"Aimbot","Mode","Speed"}});do local g=e:AddGroup({Source=E,Option="Smoothlock"});g:AddSlider({Label="Smoothlock Speed",Min=0.01,Max=1,Step=0.01,Config={"Aimbot","Mode","Speed"}});g:AddSlider({Label="Smoothlock Stickiness (%)",Min=0,Max=100,Step=1,Config={"Aimbot","Mode","Stickiness"}});end;e:AddToggle({Label="Attack Monsters",Height=24,Tooltip="Also aim at the tower monsters (Aimbot and Silent Aim both).",Config={"Aimbot","TargetMonsters"}});end;local function I(N)local P=N:AddToggle({Label="Enable Target Lock",Config={"Aimbot","TargetLock","Enabled"}});local a=N:AddKeybind({Row=P.Row,Modes={"Tap"},Default={Key="None",Mode="Tap"},InKeybindList=true,ListLabel="Target Lock",ConfigMap={Key={"Aimbot","TargetLock","Bind"},ShowInList={"Aimbot","TargetLock","BindShowInList"},Invisible={"Aimbot","TargetLock","BindInvisible"}}});a:SetFeatureEnabled(P.Value==true);P:Connect(P.ValueChanged,function(e)a:SetFeatureEnabled(e==true);end);N:AddGroup({Source=P}):AddDropdown({Label="Lock Mode",Options={"ToggleLock","AutoLock","ManualOnly"},Labels={ToggleLock="Toggle Lock",AutoLock="Auto Lock",ManualOnly="Manual Only"},Config={"Aimbot","TargetLock","Mode"}});end;return function(N,P)local a,e=N:AddSection({Title="Activation",Side="left"}),N:AddSection({Title="Target Lock",Side="right"});if P.PinHint~=nil then a:AddLabel({Label=P.PinHint});end;l(a,P.ActivationConditions);I(e);return W(N,"Aimbot",P);end;end
+local function fn35() tbl17 .aF(); tbl17 .aE();local I,W,N,P,a= tbl17 .dX(), tbl17 .h5(), tbl17 .h6(), tbl17 .h3(), tbl17 .a7();local function l(e,c)N(e,"Enable Aimbot",{"Always","Toggle","Hold"},{"Aimbot"},true);local N,E=c.Options,c.Labels;e:AddMultiDropdown({Label="Activation Rules",Options=P(N),Default=I(a(N)),Config={"Aimbot","ActivationConditions"},Labels=E});e:AddSlider({Label="Reaction Delay (s)",Min=0,Max=2,Step=0.01,Config={"Aimbot","ReactionTime"}});e:AddSlider({Label="Switch Delay (s)",Min=0,Max=2,Step=0.01,Config={"Aimbot","SwitchDelay"}});c={"Lock","Linear","Spring"};table.insert(c,3,"AI");table.insert(c,"Smoothlock");table.insert(c,"Deathlock");table.insert(c,"Shakylock");E=e:AddDropdown({Label="Aim Mode",Options=c,Config={"Aimbot","Mode","Type"}});e:AddGroup({Source=E,Option="Linear"}):AddSlider({Label="Linear Speed",Min=0.01,Max=1,Step=0.01,Config={"Aimbot","Mode","Speed"}});e:AddGroup({Source=E,Option="AI"}):AddSlider({Label="AI Speed",Min=0.01,Max=1,Step=0.01,Config={"Aimbot","Mode","Speed"}});e:AddGroup({Source=E,Option="Spring"}):AddSlider({Label="Spring Speed",Min=0.01,Max=1,Step=0.01,Config={"Aimbot","Mode","Speed"}});do local g=e:AddGroup({Source=E,Option="Smoothlock"});g:AddSlider({Label="Smoothlock Speed",Min=0.01,Max=1,Step=0.01,Config={"Aimbot","Mode","Speed"}});local okG,errG=pcall(function()g:AddSlider({Label="Smoothlock Stickiness (%)",Min=0,Max=100,Step=1,Config={"Aimbot","Mode","Stickiness"}});end);if not okG then warn("[Smoothlock] stickiness slider failed: "..tostring(errG));end;end;do local g=e:AddGroup({Source=E,Option="Shakylock"});g:AddSlider({Label="Shaky Speed",Min=0.01,Max=1,Step=0.01,Config={"Aimbot","Mode","Speed"}});local okS,errS=pcall(function()g:AddSlider({Label="Shake Amount (px)",Min=0,Max=40,Step=0.5,Config={"Aimbot","Mode","Shake"}});end);if not okS then warn("[Shakylock] shake slider failed: "..tostring(errS));end;end;e:AddToggle({Label="Attack Monsters",Height=24,Tooltip="Also aim at the tower monsters (Aimbot and Silent Aim both).",Config={"Aimbot","TargetMonsters"}});end;local function I(N)local P=N:AddToggle({Label="Enable Target Lock",Config={"Aimbot","TargetLock","Enabled"}});local a=N:AddKeybind({Row=P.Row,Modes={"Tap"},Default={Key="None",Mode="Tap"},InKeybindList=true,ListLabel="Target Lock",ConfigMap={Key={"Aimbot","TargetLock","Bind"},ShowInList={"Aimbot","TargetLock","BindShowInList"},Invisible={"Aimbot","TargetLock","BindInvisible"}}});a:SetFeatureEnabled(P.Value==true);P:Connect(P.ValueChanged,function(e)a:SetFeatureEnabled(e==true);end);N:AddGroup({Source=P}):AddDropdown({Label="Lock Mode",Options={"ToggleLock","AutoLock","ManualOnly"},Labels={ToggleLock="Toggle Lock",AutoLock="Auto Lock",ManualOnly="Manual Only"},Config={"Aimbot","TargetLock","Mode"}});end;return function(N,P)local a,e=N:AddSection({Title="Activation",Side="left"}),N:AddSection({Title="Target Lock",Side="right"});if P.PinHint~=nil then a:AddLabel({Label=P.PinHint});end;l(a,P.ActivationConditions);I(e);return W(N,"Aimbot",P);end;end
 tbl17.h7 = function()
 local h7 = tbl17.cache.h7
 if not h7 then
@@ -54578,8 +54614,102 @@ skySec:AddButton({ Label = "Restore Sky", OnClick = function()
 skyOff()
 pcall(function() sEnable:Set(false) end)
 end })
+local BLUR_RULES = {
+{ name = "Blurry Arena", ids = { "7658055825" }, url = "https://raw.githubusercontent.com/FleaNafo/Rivals-Replacements/refs/heads/main/7658055825.png" },
+}
+local blur = { on = false, token = 0, conn = nil, orig = setmetatable({}, { __mode = "k" }), assets = {} }
+local bEnable, blurOn, blurOff
+local okB, errB = pcall(function()
+local blurSec = grid:AddSection({ Title = "Blurry Textures", Side = "right" })
+bEnable = blurSec:AddToggle({ Label = "Enable Blurry Textures", Config = { "GothTex", "Blur" } })
+local blurProps = {
+Decal = { "Texture" }, Texture = { "Texture" },
+SurfaceAppearance = { "ColorMap", "NormalMap", "MetalnessMap", "RoughnessMap" },
+MeshPart = { "TextureID" }, SpecialMesh = { "TextureId" },
+}
+local function replacementFor(v)
+if type(v) ~= "string" or v == "" then return nil end
+for _, rule in ipairs(BLUR_RULES) do
+local asset = blur.assets[rule]
+if asset then
+for _, id in ipairs(rule.ids) do
+if v:match("%f[%d]" .. id .. "%f[%D]") then return asset end
+end
+end
+end
+return nil
+end
+local function applyBlurTo(inst)
+local list = blurProps[inst.ClassName]
+if not list then return end
+for _, prop in ipairs(list) do
+local ok, cur = pcall(function() return inst[prop] end)
+if ok then
+local asset = replacementFor(cur)
+if asset then
+local t = blur.orig[inst]
+if not t then t = {}; blur.orig[inst] = t end
+if t[prop] == nil then t[prop] = { cur } end
+pcall(function() inst[prop] = asset end)
+end
+end
+end
+end
+blurOff = function()
+blur.on = false
+blur.token = blur.token + 1
+if blur.conn then blur.conn:Disconnect(); blur.conn = nil end
+for inst, t in pairs(blur.orig) do
+for prop, box in pairs(t) do
+pcall(function() inst[prop] = box[1] end)
+end
+end
+blur.orig = setmetatable({}, { __mode = "k" })
+end
+blurOn = function()
+if blur.on then return end
+blur.on = true
+blur.token = blur.token + 1
+local my = blur.token
+task.spawn(function()
+local anyOk = false
+for _, rule in ipairs(BLUR_RULES) do
+local ok, res = pcall(__skyUrlToAsset, rule.url)
+if ok then
+blur.assets[rule] = res
+anyOk = true
+else
+warn("[Blurry Textures] " .. rule.name .. ": " .. tostring(res))
+end
+end
+if blur.token ~= my or not blur.on then return end
+if not anyOk then
+blur.on = false
+return
+end
+blur.conn = workspace.DescendantAdded:Connect(function(inst)
+task.defer(function()
+if blur.on then pcall(applyBlurTo, inst) end
+end)
+end)
+K.track(blur.conn)
+local list = workspace:GetDescendants()
+for i, inst in ipairs(list) do
+if blur.token ~= my or not blur.on then return end
+pcall(applyBlurTo, inst)
+if i % 250 == 0 then task.wait() end
+end
+end)
+end
+K.onUnload(blurOff)
+bEnable:OnChanged(function(v)
+if v then blurOn() else blurOff() end
+end)
+end)
+if not okB then warn("[Blurry Textures] menu build failed: " .. tostring(errB)) end
 task.delay(2, function()
 if val(tEnable, false) == true and not state.on then pcall(turnOn) end
+if bEnable and blurOn and val(bEnable, false) == true and not blur.on then pcall(blurOn) end
 end)
 end
 local function fn35() tbl17 .aE(); tbl17 .hN();local I,W,N,P= tbl17 .i1(), tbl17 .i8(), tbl17 .jd(),{World="rbxassetid://125685532120024",Lighting="rbxassetid://139232691165198",PostProcessing="rbxassetid://139684165362622",SkyWeather="rbxassetid://140109651313859"};return function(l,a)local e=a:AddTab({Label="World",Icon=P.World,Description="Lighting, post-processing, sky, and ambient sound."});pcall(function() tbl17.GothTex(e:AddTab({Label="Textures",Icon=P.World,Description="Fleasion-style texture and material swapper."}):Grid({Columns=2})) end);I((e:AddTab({Label="Lighting",Icon=P.Lighting,Description="Override time, exposure, shadows, ambient light, fog, and atmosphere."}):Grid({Columns=2})));W((e:AddTab({Label="Post Processing",Icon=P.PostProcessing,Description="Tune tone, focus, motion, and light effects."}):Grid({Columns=2})));N(l,e:AddTab({Label="Sky & Weather",Icon=P.SkyWeather,Description="Choose a skybox, ambient sound, weather, and lightning."}):Grid({Columns=2}),a);end;end
