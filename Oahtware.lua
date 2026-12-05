@@ -1,4 +1,4 @@
-local K = { connections = {}, cleanups = {}, destroyed = false, Env = { SNL_LOGO_IMAGE = "", __SNL_T0 = os.clock(), LoadingGuiNames = {}, LoadWaitMax = 1, Profile = false } }
+local K = { connections = {}, cleanups = {}, destroyed = false, Env = { SNL_LOGO_IMAGE = "", __SNL_T0 = os.clock(), LoadingGuiNames = {}, LoadWaitMax = 1, Profile = false, DiagnosticDiskLogging = false } }
 if not game:IsLoaded() then game.Loaded:Wait() end
 do
 local deadline = os.clock() + (tonumber(K.Env.LoadWaitMax) or 1)
@@ -29,7 +29,7 @@ while not ready() and os.clock() < deadline do
 task.wait(0.1)
 end
 end
-K.Build = "Oahtware 2026-12-04d: Frie Rage removed, blur restore fix, optional Profile report"
+K.Build = "Oahtware: background diagnostic IO test, gameplay/config features unchanged"
 warn("[Kicia Rebuild] build " .. K.Build)
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -83,12 +83,13 @@ end
 if not action or not (mobile or UserInputService.TouchEnabled) then return nil end
 return (mobile and 20 or 0) + (actionName(object.Name) and 10 or 0) + (object:IsA("GuiButton") and 6 or 0)
 end
+local automaticFlags = {"Automatic", "IsAutomatic", "AutoFire", "FullAuto", "Continuous"}
 local function continuous(weapon)
 local info = weapon and weapon.Info or {}
-for _, key in ipairs({"Automatic", "IsAutomatic", "AutoFire", "FullAuto", "Continuous"}) do
+for _, key in ipairs(automaticFlags) do
 if type(info[key]) == "boolean" then return info[key] end
 end
-local mode = normalized(info.FireMode or "")
+local mode = info.FireMode and normalized(info.FireMode) or ""
 if mode == "auto" or mode == "automatic" or mode == "fullauto" then return true end
 if mode == "semi" or mode == "semiauto" or mode == "single" or mode == "burst" then return false end
 local spam = info.InputSpammingEnabled
@@ -113,6 +114,8 @@ Indicator.Current = self
 return self
 end
 function Indicator:_ClearVisual()
+if not self._hasNativeVisual then return end
+self._hasNativeVisual = false
 if self._nativeSaved then
 for object, properties in pairs(self._nativeSaved) do
 for property, state in pairs(properties) do
@@ -126,6 +129,7 @@ table.clear(self._nativeSaved)
 end
 end
 function Indicator:_SetNative(object, property, value)
+self._hasNativeVisual = true
 self._nativeSaved = self._nativeSaved or {}
 local saved = self._nativeSaved[object]
 if not saved then saved = {}; self._nativeSaved[object] = saved end
@@ -177,8 +181,12 @@ warn(self._hiddenNative and "[Oahtware] mobile_shoot is hidden. Enable/show the 
 end
 return
 end
-local container = button:FindFirstChild("IconContainer")
-local icon = container and container:FindFirstChild("Icon")
+local container, icon = self._nativeContainer, self._nativeIcon
+if not container or container.Parent ~= button or not icon or icon.Parent ~= container then
+container = button:FindFirstChild("IconContainer")
+icon = container and container:FindFirstChild("Icon")
+self._nativeContainer, self._nativeIcon = container, icon
+end
 if not container or not container:IsA("ImageLabel") or not icon or not icon:IsA("ImageLabel") then
 if not self._warnedStructure then
 self._warnedStructure = true
@@ -211,11 +219,20 @@ self._pulseUntil = os.clock() + 0.5
 end
 return fired == true
 end
-function Indicator:_Render()
+function Indicator:_Render(skipPoll)
 if self._destroyed then return end
-self:_PollShot()
+if not skipPoll then self:_PollShot() end
 local hasAmmo = self._ammo == nil or self._ammo > 0
-if (self._held and hasAmmo) or os.clock() < self._pulseUntil then self:_Show() else self:_ClearVisual() end
+if (self._held and hasAmmo) or os.clock() < self._pulseUntil then
+self:_Show()
+else
+self:_ClearVisual()
+-- No idle render callback after firing/pending feedback has finished.
+if not self._firing and os.clock() > self._pendingUntil and self._bound then
+RunService:UnbindFromRenderStep(self._bindName)
+self._bound = false
+end
+end
 end
 function Indicator:_StartRender()
 if self._bound then return end
@@ -227,7 +244,6 @@ end
 function Indicator:SetFiring(firing, weapon)
 if self._destroyed then return end
 self:TrackWeapon(weapon)
-self:_StartRender()
 local rising = firing == true and not self._firing
 self._firing = firing == true
 self._held = self._firing and continuous(weapon)
@@ -236,7 +252,8 @@ local observed = self:_PollShot()
 -- A single request can precede the client's ammo/cooldown update by a frame.
 -- Only the rising edge gets a fallback pulse; repeated requests cannot extend it.
 if rising and not observed and not continuous(weapon) and (self._ammo == nil or self._ammo > 0) then self._pulseUntil = os.clock() + 0.5 end
-self:_Render()
+if self._firing or os.clock() < self._pulseUntil or os.clock() <= self._pendingUntil then self:_StartRender() end
+self:_Render(true)
 end
 function Indicator:SetActive(active)
 if active then self:SetFiring(true, self._weapon) return end
@@ -313,7 +330,7 @@ local wrf, apf, rdf = K.fn("writefile"), K.fn("appendfile"), K.fn("readfile")
 local isf, isd, mkf = K.fn("isfile"), K.fn("isfolder"), K.fn("makefolder")
 local lsf, dlf = K.fn("listfiles"), K.fn("delfile")
 local dir = "kiciarebuild/logs"
-if mkf then
+if K.Env.DiagnosticDiskLogging == true and mkf then
 for _, p in ipairs({ "kiciarebuild", dir }) do
 pcall(function() if not (isd and isd(p)) then mkf(p) end end)
 end
@@ -324,8 +341,10 @@ local path = string.format("%s/session_%s_%s.log", dir, uid, os.date("%Y%m%d_%H%
 local statePath = string.format("%s/state_%s.json", dir, uid)
 local reportPath = dir .. "/crash_reports.log"
 local lineCount, maxLines = 0, 4000
-local canWrite = (apf ~= nil) or (wrf ~= nil and rdf ~= nil and isf ~= nil)
+-- Diagnostic disk activity is opt-in. Config/manual saves are unaffected.
+local canWrite = K.Env.DiagnosticDiskLogging == true and ((apf ~= nil) or (wrf ~= nil and rdf ~= nil and isf ~= nil))
 local function append(file, text)
+if K.Env.DiagnosticDiskLogging ~= true then return end
 if apf then
 pcall(apf, file, text)
 elseif canWrite then
@@ -351,6 +370,7 @@ local state = { state = "running", path = path, started = os.time(), beat = os.t
 clock = os.clock(), tpAt = 0, peakMem = 0, maxStall = 0, stallAt = 0, kick = "", disc = "", crumbs = crumbs,
 swallowed = 0 }
 local function saveState()
+if K.Env.DiagnosticDiskLogging ~= true then return end
 state.clock = os.clock()
 state.swallowed = K.Swallowed and K.Swallowed.total or 0
 if wrf then pcall(wrf, statePath, HttpService:JSONEncode(state)) end
@@ -372,7 +392,7 @@ return "no warning of any kind (no kick prompt, no disconnect, no memory or free
 .. "terminated from outside - anti-cheat termination, a client crash, or the window / task was closed"
 end
 local prev
-if rdf and isf then
+if K.Env.DiagnosticDiskLogging == true and rdf and isf then
 local ok, data = pcall(function()
 if isf(statePath) then return HttpService:JSONDecode(rdf(statePath)) end
 return nil
@@ -425,8 +445,12 @@ K.Log("info", string.format("start build=%s account=%s place=%s job=%s private=%
 tostring(K.Build), uid, tostring(game.PlaceId), tostring(game.JobId), tostring(game.PrivateServerId ~= ""),
 state.matches, executor, rbxVersion))
 K.Log("info", "previous: " .. prevNote .. (prev and prev.last ~= "" and (" | last stats: " .. tostring(prev.last)) or ""))
+if K.Env.DiagnosticDiskLogging == true then
 warn("[Kicia Rebuild] diagnostics log: " .. path)
-if lsf and dlf then
+else
+warn("[Oahtware] Background diagnostic disk writes disabled (config saving is unchanged).")
+end
+if K.Env.DiagnosticDiskLogging == true and lsf and dlf then
 pcall(function()
 local mine = {}
 for _, f in ipairs(lsf(dir)) do
@@ -513,6 +537,7 @@ noteError("lua", tostring(message) .. " | " .. string.gsub(tostring(trace), "\n"
 end)
 local frames, elapsed, worstDt, stallLines = 0, 0, 0, 0
 hook(RunService.Heartbeat, function(dt)
+if K.Env.DiagnosticDiskLogging ~= true then return end
 frames += 1
 elapsed += dt
 if dt > worstDt then worstDt = dt end
@@ -570,6 +595,7 @@ K.Log("pcall", string.format("swallowed so far: %d (%d distinct) | most frequent
 string.gsub(summary(3), "\n", " ;")))
 end
 end
+if K.Env.DiagnosticDiskLogging == true then
 task.spawn(function()
 local tick3 = 0
 while not K.destroyed do
@@ -588,6 +614,7 @@ end
 saveState()
 end
 end)
+end
 K.onUnload(function()
 flushSwallowed("final")
 for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
@@ -27553,7 +27580,7 @@ if tbl18 == nil then
 local raycastParams = RaycastParams.new()
 raycastParams.FilterType = Enum.RaycastFilterType.Include
 raycastParams.IgnoreWater = true
-tbl18 = { Params = raycastParams, IsDirty = v86[34], Instances = {} }
+tbl18 = { Params = raycastParams, IsDirty = v86[34], Instances = {}, Revision = 0 }
 arg._partsParamsByIncluded[arg2] = tbl18
 end
 if tbl18.IsDirty then
@@ -27571,9 +27598,10 @@ end
 end
 end
 tbl18.Params.FilterDescendantsInstances = instances
+tbl18.Revision = (tbl18.Revision or 0) + 1
 tbl18.IsDirty = false
 end
-return tbl18.Params
+return tbl18.Params, tbl18
 end
 index2.GetMapRevision = function(arg)
 return arg._mapRevision
@@ -49626,7 +49654,7 @@ arg._mobileShootIndicator:SetActive(false)
 end
 -- Keep the shared world-include parameters unchanged; only Triggerbot adds NPC parts.
 index2._GetTriggerParams = function(self, settings)
-local base = self._worldInclude:GetParamsIncluding(self._includedHitboxes)
+local base, baseCache = self._worldInclude:GetParamsIncluding(self._includedHitboxes)
 if not base or not settings.TargetMonsters then return base, nil end
 if not self._monsterRaycastParams then
 self._monsterRaycastParams = RaycastParams.new()
@@ -49634,12 +49662,13 @@ self._monsterRaycastParams.FilterType = Enum.RaycastFilterType.Include
 self._monsterRaycastInstances = {}
 self._monsterTargets = {}
 self._monsterByPart = {}
+self._monsterSelectedParts = {}
 end
 local instances, targets, byPart = self._monsterRaycastInstances, self._monsterTargets, self._monsterByPart
-table.clear(instances)
+local selected = self._monsterSelectedParts
 table.clear(targets)
 table.clear(byPart)
-for _, instance in ipairs(base.FilterDescendantsInstances) do table.insert(instances, instance) end
+table.clear(selected)
 tbl17.MT().AppendStates(self._fighters, targets)
 for _, target in ipairs(targets) do
 local state = target.Character.State
@@ -49649,15 +49678,32 @@ for name, enabled in pairs(selection) do
 local part = enabled and state.TargetPartsByName[name] or nil
 if part and part.Parent and not byPart[part] then
 byPart[part] = target
-table.insert(instances, part)
+table.insert(selected, part)
 end
+end
+end
+local baseInstances = baseCache and baseCache.Instances or base.FilterDescendantsInstances
+local baseCount = #baseInstances
+local dirty = baseCache == nil or self._monsterBaseParams ~= base
+or self._monsterBaseCache ~= baseCache or self._monsterBaseRevision ~= baseCache.Revision
+or #instances ~= baseCount + #selected
+if not dirty then
+for i, part in ipairs(selected) do
+if instances[baseCount + i] ~= part then dirty = true break end
 end
 end
 local params = self._monsterRaycastParams
-params.IgnoreWater = base.IgnoreWater
-params.CollisionGroup = base.CollisionGroup
-params.RespectCanCollide = base.RespectCanCollide
+if params.IgnoreWater ~= base.IgnoreWater then params.IgnoreWater = base.IgnoreWater end
+if params.CollisionGroup ~= base.CollisionGroup then params.CollisionGroup = base.CollisionGroup end
+if params.RespectCanCollide ~= base.RespectCanCollide then params.RespectCanCollide = base.RespectCanCollide end
+if dirty then
+table.clear(instances)
+for _, instance in ipairs(baseInstances) do table.insert(instances, instance) end
+for _, part in ipairs(selected) do table.insert(instances, part) end
 params.FilterDescendantsInstances = instances
+self._monsterBaseParams, self._monsterBaseCache = base, baseCache
+self._monsterBaseRevision = baseCache and baseCache.Revision or nil
+end
 return params, byPart
 end
 index2._CheckCrosshair = function(arg, arg2, arg3)
@@ -56603,6 +56649,9 @@ return nil
 end
 local record = monsterRecords[model]
 if record ~= nil and record.Entity == entity then
+local pass = K._TargetPassId
+if pass ~= nil and record.RefreshPass == pass then return record end
+record.RefreshPass = pass
 local aliveState = record.AliveState
 local humanoid = v102(entity, "Humanoid")
 local head, body = monsterHitboxes(entity, model)
@@ -56664,7 +56713,7 @@ local data = v102(entity, "Data")
 return data ~= nil and v102(data, "IsInvincible") == true
 end,
 }
-record = { FighterState = fighterState, AliveState = aliveState, Entity = entity }
+record = { FighterState = fighterState, AliveState = aliveState, Entity = entity, RefreshPass = K._TargetPassId }
 monsterRecords[model] = record
 return record
 end
@@ -63776,6 +63825,7 @@ local v238 = v147:Add(v129.new(v237))
 v188:ReportResult(v238:LoadCoreConfig())
 local v239 = v147:Add(v146.new())
 v239:SetPreCameraRender(function(arg2)
+K._TargetPassId = (K._TargetPassId or 0) + 1
 v218:Update()
 v220:Update(arg2)
 v231:PreCameraRenderUpdate()
@@ -63894,6 +63944,7 @@ if d > (profMax[name] or 0) then profMax[name] = d end
 return r
 end
 v239:SetHeartbeat(function(arg2)
+K._TargetPassId = (K._TargetPassId or 0) + 1
 timed("v199.HeartbeatUpdate", v199.HeartbeatUpdate, v199)
 timed("v190", v190.Update, v190, arg2)
 if K.NebulaInst then timed("Nebula", K.NebulaInst.Update, K.NebulaInst, arg2) end
@@ -63910,7 +63961,7 @@ if v227 then
 timed("v227", v227.Update, v227, arg2)
 end
 timed("underground", applyUnderground, arg2)
-timed("v228", v228.Update, v228, arg2)
+timed("Triggerbot", v228.Update, v228, arg2)
 timed("SilentAim(v219)", v219.Update, v219, arg2)
 timed("v232", v232.Update, v232)
 timed("v233", v233.Update, v233)
