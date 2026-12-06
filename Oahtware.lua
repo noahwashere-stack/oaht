@@ -29,8 +29,8 @@ while not ready() and os.clock() < deadline do
 task.wait(0.1)
 end
 end
-K.Build = "Oahtware: budgeted name-spoofer identity refresh, uncapped"
-warn("[Kicia Rebuild] build " .. K.Build)
+K.Build = "Oahtware: sheneverknew UI port, complete feature/config runtime, uncapped"
+warn("[Oahtware] build " .. K.Build)
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
@@ -522,7 +522,7 @@ end
 K.MobileShootIndicator = Indicator
 end
 K.AccountId = tostring(player.UserId)
-K.AccountDir = "kiciarebuild/rivals/accounts/" .. K.AccountId
+K.AccountDir = "oahtware/rivals/accounts/" .. K.AccountId
 local rawget, rawset = rawget, rawset
 function K.fn(name)
 local v
@@ -530,6 +530,90 @@ pcall(function() v = getfenv(0)[name] end)
 if type(v) ~= "function" then pcall(function() v = getfenv()[name] end) end
 return type(v) == "function" and v or nil
 end
+-- One-time, non-destructive storage migration. The legacy folder is read-only.
+do
+function K.MigrateStorage()
+local exists,isFolder,list,read,write,mkdir=K.fn("isfile"),K.fn("isfolder"),K.fn("listfiles"),K.fn("readfile"),K.fn("writefile"),K.fn("makefolder")
+if not (exists and isFolder and list and read and write and mkdir) then return false,0 end
+local oldRoot,newRoot="kiciarebuild","oahtware"
+local marker=newRoot.."/.legacy_storage_migrated_v1"
+local function folder(path)
+local ok,found=pcall(isFolder,path)
+if ok and found then return true end
+local made,result=pcall(mkdir,path)
+if not made or result==false then return false end
+local checked,present=pcall(isFolder,path)
+return checked and present==true
+end
+if not folder(newRoot) then return false,0 end
+local marked,done=pcall(exists,marker)
+if marked and done then return true,0 end
+local ok,present=pcall(isFolder,oldRoot)
+if not ok then return false,0 end
+if not present then return true,0 end
+local queue={{Source=oldRoot,Relative=""}}
+local visited={};local head,copied,failed,ops=1,0,false,0
+local started=os.clock()
+while head<=#queue do
+local entry=queue[head];head+=1
+if visited[entry.Relative] then continue end
+visited[entry.Relative]=true
+local destination=newRoot..(entry.Relative~="" and "/"..entry.Relative or "")
+if not folder(destination) then failed=true;continue end
+local listed,children=pcall(list,entry.Source)
+if not listed or type(children)~="table" then failed=true;continue end
+for _,source in ipairs(children) do
+if type(source)~="string" then failed=true;continue end
+local normal=source:gsub("\\","/"):gsub("^%./",""):gsub("/+$","")
+local relative
+if normal:sub(1,#oldRoot+1)==oldRoot.."/" then relative=normal:sub(#oldRoot+2)
+else
+local position=normal:find("/"..oldRoot.."/",1,true)
+if position then relative=normal:sub(position+#oldRoot+2)
+elseif not normal:find("/",1,true) then
+relative=(entry.Relative~="" and entry.Relative.."/" or "")..normal
+source=entry.Source.."/"..source
+end
+end
+local safe=relative~=nil and relative~="" and relative:sub(1,1)~="/" and not relative:find(":",1,true)
+if safe then
+for segment in relative:gmatch("[^/]+") do if segment==".." or segment=="." then safe=false;break end end
+end
+-- Only direct descendants of this queued directory may be enumerated.
+local expected=entry.Relative~="" and entry.Relative.."/" or ""
+if safe and relative:sub(1,#expected)==expected and not relative:sub(#expected+1):find("/",1,true) then
+local checked,directory=pcall(isFolder,source)
+if not checked then failed=true
+elseif directory then queue[#queue+1]={Source=source,Relative=relative}
+else
+local target=newRoot.."/"..relative
+local checkedFile,found=pcall(exists,target)
+if not checkedFile then failed=true
+elseif not found then
+local loaded,contents=pcall(read,source)
+if loaded and type(contents)=="string" then
+local saved,result=pcall(write,target,contents)
+if saved and result~=false then copied+=1 else failed=true end
+else failed=true end
+end
+end
+else failed=true end
+ops+=1
+if ops>=64 or os.clock()-started>=0.002 then
+ops=0;task.wait();started=os.clock()
+end
+end
+end
+if not failed then
+local saved,result=pcall(write,marker,"Legacy files copied without overwriting oahtware files.")
+if not saved or result==false then failed=true end
+end
+if failed then warn("[Oahtware] Some legacy files could not be migrated; originals were kept. Migration will retry next load.") end
+return not failed,copied
+end
+K.MigrateStorage()
+end
+
 local getthreadidentity_ = K.fn("getthreadidentity") or K.fn("getidentity")
 local setthreadidentity_ = K.fn("setthreadidentity") or K.fn("setidentity")
 local sethiddenproperty_ = K.fn("sethiddenproperty")
@@ -557,9 +641,9 @@ do
 local wrf, apf, rdf = K.fn("writefile"), K.fn("appendfile"), K.fn("readfile")
 local isf, isd, mkf = K.fn("isfile"), K.fn("isfolder"), K.fn("makefolder")
 local lsf, dlf = K.fn("listfiles"), K.fn("delfile")
-local dir = "kiciarebuild/logs"
+local dir = "oahtware/logs"
 if K.Env.DiagnosticDiskLogging == true and mkf then
-for _, p in ipairs({ "kiciarebuild", dir }) do
+for _, p in ipairs({ "oahtware", dir }) do
 pcall(function() if not (isd and isd(p)) then mkf(p) end end)
 end
 end
@@ -661,7 +745,7 @@ os.date("%Y-%m-%d %H:%M:%S"), guessCause(prev, gap), tostring(prev.state), tostr
 os.date("%H:%M:%S", tonumber(prev.beat) or 0), gap, tostring(prev.matches), tostring(prev.last),
 tonumber(prev.peakMem) or 0, tonumber(prev.maxStall) or 0, tostring(prev.swallowed), lastActions, tail))
 prevNote = "PREVIOUS SESSION DID NOT END CLEANLY - likely cause: " .. guessCause(prev, gap)
-warn("[Kicia Rebuild] the previous session did not end cleanly - see " .. reportPath)
+warn("[Oahtware] the previous session did not end cleanly - see " .. reportPath)
 end
 end
 saveState()
@@ -674,7 +758,7 @@ tostring(K.Build), uid, tostring(game.PlaceId), tostring(game.JobId), tostring(g
 state.matches, executor, rbxVersion))
 K.Log("info", "previous: " .. prevNote .. (prev and prev.last ~= "" and (" | last stats: " .. tostring(prev.last)) or ""))
 if K.Env.DiagnosticDiskLogging == true then
-warn("[Kicia Rebuild] diagnostics log: " .. path)
+warn("[Oahtware] diagnostics log: " .. path)
 else
 warn("[Oahtware] Background diagnostic disk writes disabled (config saving is unchanged).")
 end
@@ -851,6 +935,115 @@ state.state, state.beat = "clean", os.time()
 saveState()
 end)
 end
+-- UI design adapted from sheneverknew's supplied panel.
+-- Oahtware uses its original controls, reactive store and versioned profiles throughout.
+do
+local UI = {}
+K.MatrixUI = UI
+UI.Colors = {
+Panel=Color3.fromHex("18222e"), Launcher=Color3.fromHex("222c3b"), Row=Color3.fromHex("1e2a38"),
+Blue=Color3.fromHex("1b7cff"), Line=Color3.fromHex("34486a"), Off=Color3.fromHex("151d28"),
+White=Color3.new(1,1,1), Muted=Color3.fromHex("8c9099"), Orange=Color3.fromHex("cc8a3a"),
+Red=Color3.fromHex("d9433f"), Green=Color3.fromHex("3fbf6a"),
+}
+function UI.Create(class, props, parent)
+local object=Instance.new(class)
+for key,value in pairs(props) do object[key]=value end
+object.Parent=parent
+return object
+end
+function UI.Corner(parent,radius)
+return UI.Create("UICorner",{CornerRadius=UDim.new(0,radius)},parent)
+end
+function UI.Text(parent,text,props)
+local options={BackgroundTransparency=1,BorderSizePixel=0,Font=Enum.Font.GothamBold,TextSize=11,
+TextColor3=UI.Colors.White,Text=text,TextXAlignment=Enum.TextXAlignment.Left}
+for key,value in pairs(props or {}) do options[key]=value end
+return UI.Create("TextLabel",options,parent)
+end
+function UI.Button(parent,text,props)
+local options={AutoButtonColor=false,BorderSizePixel=0,Font=Enum.Font.GothamBold,TextSize=11,
+TextColor3=UI.Colors.White,Text=text,BackgroundColor3=UI.Colors.Blue}
+for key,value in pairs(props or {}) do options[key]=value end
+return UI.Create("TextButton",options,parent)
+end
+local GLYPHS={
+o={".....",".....",".XXX.","X...X","X...X","X...X",".XXX."},
+a={".....",".....",".XXX.","....X",".XXXX","X...X",".XXXX"},
+h={"X....","X....","X.XX.","XX..X","X...X","X...X","X...X"},
+t={".X..",".X..","XXX.",".X..",".X..",".X..","..XX"},
+w={".....",".....","X...X","X...X","X.X.X","XX.XX","X...X"},
+r={".....",".....","X.XX.","XX..X","X....","X....","X...."},
+e={".....",".....",".XXX.","X...X","XXXXX","X....",".XXXX"},
+}
+function UI.Logo(parent,x,y,pw,ph)
+local text="oahtware"
+local columns=0
+for i=1,#text do columns+=#GLYPHS[text:sub(i,i)][1]+(i<#text and 1 or 0) end
+local width=columns*pw
+local holder=UI.Create("Frame",{Name="OahtwareLogo",BackgroundTransparency=1,Size=UDim2.fromOffset(width,7*ph),Position=UDim2.fromOffset(x,y)},parent)
+local column=0
+local dark,light=Color3.fromHex("2d62b3"),Color3.fromHex("b5d6fa")
+for i=1,#text do
+local glyph=GLYPHS[text:sub(i,i)]
+for row,pattern in ipairs(glyph) do
+for col=1,#pattern do
+if pattern:sub(col,col)=="X" then
+local left=math.floor((column+col-1)*pw+0.5)
+local right=math.floor((column+col)*pw+0.5)
+local top,bottom=math.floor((row-1)*ph+0.5),math.floor(row*ph+0.5)
+UI.Create("Frame",{BorderSizePixel=0,BackgroundColor3=dark:Lerp(light,(left+right)/(2*width)),Position=UDim2.fromOffset(left,top),Size=UDim2.fromOffset(right-left,bottom-top)},holder)
+end
+end
+end
+column+=#glyph[1]+1
+end
+return holder
+end
+-- Shared event-driven dragging. Touch drags follow only the finger that started them.
+function UI.Drag(handle,target,trove,onEnd)
+local input,start,origin
+local uis=game:GetService("UserInputService")
+trove:Connect(handle.InputBegan,function(event)
+if event.UserInputType~=Enum.UserInputType.MouseButton1 and event.UserInputType~=Enum.UserInputType.Touch then return end
+input=event;start=Vector2.new(event.Position.X,event.Position.Y);origin=target.Position
+end)
+trove:Connect(uis.InputChanged,function(event)
+if not input then return end
+if input.UserInputType==Enum.UserInputType.Touch then if event~=input then return end
+elseif event.UserInputType~=Enum.UserInputType.MouseMovement then return end
+local delta=Vector2.new(event.Position.X,event.Position.Y)-start
+target.Position=UDim2.new(origin.X.Scale,origin.X.Offset+delta.X,origin.Y.Scale,origin.Y.Offset+delta.Y)
+end)
+trove:Connect(uis.InputEnded,function(event)
+if not input then return end
+if event==input or (input.UserInputType~=Enum.UserInputType.Touch and event.UserInputType==Enum.UserInputType.MouseButton1) then
+input=nil
+if onEnd then onEnd(target.Position) end
+end
+end)
+end
+-- Full-profile backend used by both the gear panel and the original Settings pages.
+function UI.CleanProfileName(value)
+local name=tostring(value or ""):match("^%s*(.-)%s*$"):gsub("%.json$","")
+if name=="" or name=="." or name==".." or name:find('[\\/:*?"<>|%c]') then return nil end
+return name
+end
+function UI.ProfileAction(menu,operation,name)
+local persistence=menu:GetPersistence()
+if not persistence then return false,"Profile storage unavailable" end
+name=UI.CleanProfileName(name)
+if not name then return false,"Enter a valid config name" end
+local method=operation=="load" and persistence.LoadFromFile or persistence.SaveToFile
+local ok,result=pcall(method,persistence,name)
+if not ok then return false,tostring(result) end
+if type(result)~="table" or not result.Ok then
+return false,tostring(type(result)=="table" and result.Error and result.Error.Detail or "Operation failed")
+end
+return true,(operation=="load" and "Loaded " or "Saved ")..name
+end
+end
+
 -- Shared weapon classification and input-only Shoot Hold. No new game hooks.
 do
 local flags = {"Automatic", "IsAutomatic", "AutoFire", "FullAuto", "Continuous"}
@@ -932,9 +1125,24 @@ end))
 table.insert(self._buttonConnections, button.InputEnded:Connect(function(input) self._touches[input] = nil end))
 end
 end
+function QoL:_UsesNativeTouchFire()
+local uis=self._uis
+if not uis.TouchEnabled then return false end
+-- A phone/tablet can report emulated MouseButton1 for unrelated screen touches.
+-- Never use that emulated mouse state as its fire-button activation source.
+if uis.KeyboardEnabled~=true then return true end
+local ok,touchPreferred=pcall(function()return uis.PreferredInput==Enum.PreferredInput.Touch end)
+if ok and touchPreferred then return true end
+if type(uis.GetLastInputType)=="function" then
+local got,last=pcall(uis.GetLastInputType,uis)
+if got and last==Enum.UserInputType.Touch then return true end
+end
+return false
+end
 function QoL:IsHeld()
 if self._destroyed or not self._focused or self._uis:GetFocusedTextBox() ~= nil then return false end
-if self._uis:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) or self._gamepad then return true end
+if self._gamepad then return true end
+if not self:_UsesNativeTouchFire() and self._uis:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) then return true end
 local button = self._button
 if button == nil then return false end
 local p = button
@@ -944,7 +1152,17 @@ if p:IsA("ScreenGui") and not p.Enabled then return false end
 p = p.Parent
 end
 if not button:IsDescendantOf(self._player) then return false end
-return next(self._touches) ~= nil
+local held=false
+for input in pairs(self._touches) do
+-- Poll the original touch too: GUI replacement/focus changes can lose End callbacks.
+local state=input.UserInputState
+if state==Enum.UserInputState.End or state==Enum.UserInputState.Cancel then
+self._touches[input]=nil
+else
+held=true
+end
+end
+return held
 end
 function QoL:_CancelReload()
 self._watchedGun, self._lastAmmo, self._sawReload = nil, nil, false
@@ -3080,7 +3298,7 @@ return r.c
 end
 end
 do
-local function fn35()return table.freeze({Medium=Font.new("rbxassetid://12187365364",Enum.FontWeight.Medium,Enum.FontStyle.Normal),SemiBold=Font.new("rbxassetid://12187365364",Enum.FontWeight.SemiBold,Enum.FontStyle.Normal),Bold=Font.new("rbxassetid://12187365364",Enum.FontWeight.Bold,Enum.FontStyle.Normal)});end
+local function fn35()return table.freeze({Medium=Font.fromEnum(Enum.Font.GothamBold),SemiBold=Font.fromEnum(Enum.Font.GothamBold),Bold=Font.fromEnum(Enum.Font.GothamBold)});end
 tbl17.s = function()
 local s = tbl17.cache.s
 if not s then
@@ -3109,7 +3327,7 @@ return t.c
 end
 end
 do
-local function fn35()local I= tbl17 .t();local l,W,N=I.GuiService,I.UserInputService,{DesignSize=UDim2.fromOffset(919,643),MinSize=UDim2.fromOffset(700,400),Scale=1};local function I()return workspace.CurrentCamera;end;local function P(a)if not a then return false;end;a=I();if a==nil then return false;end;local I=a.ViewportSize;return math.min(I.X,I.Y)>500;end;local function I(a)if a then return false;end;a=W.PreferredInput;if a==Enum.PreferredInput.Touch then return true;end;if a==Enum.PreferredInput.KeyboardAndMouse or a==Enum.PreferredInput.Gamepad then return false;end;a=W:GetLastInputType();if a==Enum.UserInputType.Touch then return true;end;if a==Enum.UserInputType.MouseButton1 or a==Enum.UserInputType.MouseButton2 or a==Enum.UserInputType.MouseMovement or a==Enum.UserInputType.Keyboard then return false;end;return W.TouchEnabled;end;local a=l:IsTenFootInterface();local l=I(a);local I;N.IsMobile=function()return l;end;N.ForceMobileLayout=function(e)l=true;I=e==true;end;N.IsTablet=function()local l=I;if l==nil then l=P(N.IsMobile());I=l;end;return l;end;N.HasTouch=function()return not a and W.TouchEnabled;end;N.WantsMobileButtons=function()return N.HasTouch()or(N.IsMobile());end;return N;end
+local function fn35()local I= tbl17 .t();local l,W,N=I.GuiService,I.UserInputService,{DesignSize=UDim2.fromOffset(637,550),MinSize=UDim2.fromOffset(300,320),Scale=1};local function I()return workspace.CurrentCamera;end;local function P(a)if not a then return false;end;a=I();if a==nil then return false;end;local I=a.ViewportSize;return math.min(I.X,I.Y)>500;end;local function I(a)if a then return false;end;a=W.PreferredInput;if a==Enum.PreferredInput.Touch then return true;end;if a==Enum.PreferredInput.KeyboardAndMouse or a==Enum.PreferredInput.Gamepad then return false;end;a=W:GetLastInputType();if a==Enum.UserInputType.Touch then return true;end;if a==Enum.UserInputType.MouseButton1 or a==Enum.UserInputType.MouseButton2 or a==Enum.UserInputType.MouseMovement or a==Enum.UserInputType.Keyboard then return false;end;return W.TouchEnabled;end;local a=l:IsTenFootInterface();local l=I(a);local I;N.IsMobile=function()return l;end;N.ForceMobileLayout=function(e)l=true;I=e==true;end;N.IsTablet=function()local l=I;if l==nil then l=P(N.IsMobile());I=l;end;return l;end;N.HasTouch=function()return not a and W.TouchEnabled;end;N.WantsMobileButtons=function()return N.HasTouch()or(N.IsMobile());end;return N;end
 tbl17.u = function()
 local u = tbl17.cache.u
 if not u then
@@ -3121,7 +3339,21 @@ return u.c
 end
 end
 do
-local function fn35()local I,W,N,P= tbl17 .u(),{},table.freeze({IsCompact=false,Rail=table.freeze({Width=100,HeaderHeight=85,TabsTop=102,TabSize=66,TabGap=4,TabIconSize=26,LogoSize=Vector2.new(48,37),ShowLabels=true}),Page=table.freeze({HasTitleBlock=true,OuterInset=18,HorizontalInset=17,HeaderHeight=85,TabsHeight=84,BottomInset=17,TitleTextSize=18,DescriptionTextSize=13,TabMinWidth=50,TabHeight=50,TabIconSize=24,TabTextSize=16,TabGap=14,TabPaddingLeft=13,TabPaddingRight=16,SearchCollapsedWidth=90,SearchExpandedWidth=260,SearchHeight=33,SearchRightInset=14}),Navigation=table.freeze({CueDepth=12,RevealPadding=4,VisibilityEpsilon=1}),Grid=table.freeze({Gap=17,MinColumnWidth=220}),Section=table.freeze({Gap=17,TitleGap=16,InnerPadding=12,ElementGap=12,GroupGap=12,TitleTextSize=16,MultiHeaderHeight=45,MultiHeaderGap=12,MultiHeaderPadding=12,MultiPaneTop=57,MultiTabTextSize=16}),Row=table.freeze({Height=24,TextSize=16,ControlVerticalInset=0,ControlHeight=22,AttachmentGap=11,ListRowHeight=26}),Button=table.freeze({RowHeight=24,VisualHeight=22,Gap=13})}),table.freeze({IsCompact=true,Rail=table.freeze({Width=52,HeaderHeight=48,TabsTop=52,TabSize=44,TabGap=2,TabIconSize=20,LogoSize=Vector2.new(24,19),ShowLabels=false}),Page=table.freeze({HasTitleBlock=true,OuterInset=12,HorizontalInset=12,HeaderHeight=44,TabsHeight=40,BottomInset=12,TitleTextSize=16,DescriptionTextSize=10,TabMinWidth=44,TabHeight=34,TabIconSize=18,TabTextSize=13,TabGap=6,TabPaddingLeft=8,TabPaddingRight=10,SearchCollapsedWidth=32,SearchExpandedWidth=220,SearchHeight=32,SearchRightInset=8}),Navigation=table.freeze({CueDepth=12,RevealPadding=4,VisibilityEpsilon=1}),Grid=table.freeze({Gap=12,MinColumnWidth=220}),Section=table.freeze({Gap=12,TitleGap=8,InnerPadding=8,ElementGap=8,GroupGap=8,TitleTextSize=15,MultiHeaderHeight=36,MultiHeaderGap=8,MultiHeaderPadding=8,MultiPaneTop=44,MultiTabTextSize=13}),Row=table.freeze({Height=32,TextSize=14,ControlVerticalInset=4,ControlHeight=24,AttachmentGap=8,ListRowHeight=32}),Button=table.freeze({RowHeight=32,VisualHeight=30,Gap=8})});local l=table.freeze({IsCompact=true,Rail=P.Rail,Page=table.freeze({HasTitleBlock=false,OuterInset=12,HorizontalInset=12,HeaderHeight=0,TabsHeight=44,BottomInset=12,TitleTextSize=16,DescriptionTextSize=10,TabMinWidth=44,TabHeight=36,TabIconSize=18,TabTextSize=14,TabGap=6,TabPaddingLeft=8,TabPaddingRight=10,SearchCollapsedWidth=32,SearchExpandedWidth=220,SearchHeight=32,SearchRightInset=8}),Navigation=P.Navigation,Grid=table.freeze({Gap=12,MinColumnWidth=330}),Section=P.Section,Row=table.freeze({Height=40,TextSize=15,ControlVerticalInset=6,ControlHeight=28,AttachmentGap=8,ListRowHeight=40}),Button=table.freeze({RowHeight=40,VisualHeight=36,Gap=8})});W.get=function()if not I.IsMobile()then return N;end;if I.IsTablet()then return P;end;return l;end;return W;end
+local function fn35()
+local device=tbl17.u()
+local function metrics(mobile,phone)
+return table.freeze({IsCompact=true,
+Rail=table.freeze({Width=0,HeaderHeight=58,TabsTop=60,TabSize=90,TabGap=0,TabIconSize=0,LogoSize=Vector2.new(110,21),ShowLabels=true}),
+Page=table.freeze({HasTitleBlock=false,OuterInset=10,HorizontalInset=2,HeaderHeight=0,TabsHeight=36,BottomInset=4,TitleTextSize=12,DescriptionTextSize=10,TabMinWidth=54,TabHeight=30,TabIconSize=14,TabTextSize=11,TabGap=5,TabPaddingLeft=8,TabPaddingRight=8,SearchCollapsedWidth=30,SearchExpandedWidth=220,SearchHeight=28,SearchRightInset=4}),
+Navigation=table.freeze({CueDepth=8,RevealPadding=4,VisibilityEpsilon=1}),
+Grid=table.freeze({Gap=5,MinColumnWidth=phone and 280 or 250}),
+Section=table.freeze({Gap=10,TitleGap=6,InnerPadding=6,ElementGap=5,GroupGap=5,TitleTextSize=12,MultiHeaderHeight=32,MultiHeaderGap=6,MultiHeaderPadding=6,MultiPaneTop=38,MultiTabTextSize=11}),
+Row=table.freeze({Height=mobile and 38 or 30,TextSize=mobile and 12 or 11,ControlVerticalInset=mobile and 7 or 4,ControlHeight=mobile and 24 or 22,AttachmentGap=8,ListRowHeight=mobile and 34 or 26}),
+Button=table.freeze({RowHeight=mobile and 38 or 30,VisualHeight=mobile and 32 or 26,Gap=8})})
+end
+local desktop,tablet,phone=metrics(false,false),metrics(true,false),metrics(true,true)
+return {get=function()if not device.IsMobile() then return desktop end;return device.IsTablet() and tablet or phone end}
+end
 tbl17.v = function()
 local v115 = tbl17.cache.v
 if not v115 then
@@ -3210,7 +3442,7 @@ return y.c
 end
 end
 do
-local function fn35()return{Accent=Color3.fromRGB(190,28,72),Outline=Color3.fromRGB(58,16,40),Background=Color3.fromRGB(8,4,11),ElementBackground=Color3.fromRGB(15,7,18),TabButtonSelected=Color3.fromRGB(66,16,44),Unselected=Color3.fromRGB(104,76,94),TextColor=Color3.fromRGB(222,200,216),ToggleCircleUnselected=Color3.fromRGB(88,48,72),ToggleBackgroundUnselected=Color3.fromRGB(22,10,20),GradientTop=Color3.fromRGB(34,10,28),GradientMid=Color3.fromRGB(14,5,16),GradientDark=Color3.fromRGB(7,3,9),GradientDeep=Color3.fromRGB(2,1,4),TabHighlight=Color3.fromRGB(66,16,44),TabShadow=Color3.fromRGB(48,10,40)};end
+local function fn35()return {Accent=Color3.fromRGB(27,124,255),Outline=Color3.fromRGB(52,72,106),Background=Color3.fromRGB(24,34,46),ElementBackground=Color3.fromRGB(30,42,56),TabButtonSelected=Color3.fromRGB(51,92,150),Unselected=Color3.fromRGB(140,144,153),TextColor=Color3.fromRGB(255,255,255),ToggleCircleUnselected=Color3.fromRGB(140,144,153),ToggleBackgroundUnselected=Color3.fromRGB(21,29,40),GradientTop=Color3.fromRGB(30,42,56),GradientMid=Color3.fromRGB(30,42,56),GradientDark=Color3.fromRGB(24,34,46),GradientDeep=Color3.fromRGB(21,29,39),TabHighlight=Color3.fromRGB(51,92,150),TabShadow=Color3.fromRGB(42,52,66)}end
 tbl17.z = function()
 local z = tbl17.cache.z
 if not z then
@@ -3273,12 +3505,6 @@ fn37(arg, arg4)
 end
 index2.BindGradient = function(arg, arg2, arg3, arg4)
 arg2.Color = fn36(arg3, arg4)
-task.defer(function()
-local gp = arg2.Parent
-if gp and gp:IsA("GuiObject") and gp.Name ~= "GothBackground" and gp.BackgroundTransparency == 0 then
-gp.BackgroundTransparency = 0.32
-end
-end)
 table.insert(arg._gradients, { Gradient = arg2, Tokens = arg3, Times = arg4 })
 for _, v116 in arg3, nil, nil do
 fn37(arg, v116)
@@ -3705,7 +3931,10 @@ end
 arg:_BuildBareRoot(parent, layoutOrder, ctx)
 else
 local textButton = Instance.new("TextButton")
-textButton.BackgroundTransparency = 1
+textButton.BackgroundTransparency = 0
+ctx.Batch:Bind(textButton,"BackgroundColor3","ElementBackground")
+local corner=Instance.new("UICorner");corner.CornerRadius=UDim.new(0,2);corner.Parent=textButton
+local padding=Instance.new("UIPadding");padding.PaddingLeft=UDim.new(0,8);padding.PaddingRight=UDim.new(0,8);padding.Parent=textButton
 textButton.Size = UDim2.new(1, 0, 0, arg._height)
 textButton.BorderSizePixel = 0
 textButton.AutomaticSize = Enum.AutomaticSize.Y
@@ -3942,7 +4171,7 @@ textLabel.Text = arg.Label
 textLabel.BackgroundTransparency = 1
 textLabel.Size = UDim2.fromScale(1, 1)
 textLabel.BorderSizePixel = 0
-textLabel.TextSize = 16
+textLabel.TextSize = 11
 textLabel.Parent = frame
 arg._title = textLabel
 if variant == "default" then
@@ -7306,11 +7535,11 @@ index2.__index = index2
 local function fn37(arg, arg2, arg3, arg4)
 local backgroundTransparency = v86[63]
 local ToggleCircleUnselected = v117.get("ToggleCircleUnselected")
-local udim2 = UDim2.fromOffset(v86[155], 2)
+local udim2 = UDim2.fromOffset(3, 3)
 if arg3 then
-udim2 = UDim2.fromOffset(13, v86[56])
+udim2 = UDim2.fromOffset(19, 3)
 backgroundTransparency = 0
-ToggleCircleUnselected = color
+ToggleCircleUnselected = Color3.new(1,1,1)
 end
 if arg4 then
 arg2.Fill.BackgroundTransparency = backgroundTransparency
@@ -7325,14 +7554,11 @@ local function fn38(arg, parent, arg2)
 local instance = Instance.new(v86[128])
 instance.AnchorPoint = Vector2.new(1, v86[101])
 instance.Position = UDim2.fromScale(1, v86[101])
-instance.Size = UDim2.fromOffset(32, 20)
+instance.Size = UDim2.fromOffset(34, 18)
 instance.BorderSizePixel = 0
 instance.BackgroundColor3 = color
 instance.Parent = parent
-local instance2 = Instance.new(v86[46])
-instance2.Rotation = 90
-arg2.Batch:BindGradient(instance2, { "ToggleBackgroundUnselected", "GradientDark" })
-instance2.Parent = instance
+arg2.Batch:Bind(instance,"BackgroundColor3","ToggleBackgroundUnselected")
 local uiCorner = Instance.new("UICorner")
 uiCorner.CornerRadius = UDim.new(1, 0)
 uiCorner.Parent = instance
@@ -7346,8 +7572,8 @@ local uiCorner2 = Instance.new("UICorner")
 uiCorner2.CornerRadius = UDim.new(1, v86[186])
 uiCorner2.Parent = instance3
 local frame = Instance.new("Frame")
-frame.Position = UDim2.fromOffset(v86[155], 2)
-frame.Size = UDim2.fromOffset(16, 16)
+frame.Position = UDim2.fromOffset(3, 3)
+frame.Size = UDim2.fromOffset(12, 12)
 frame.BorderSizePixel = v86[186]
 frame.BackgroundColor3 = v117.get("ToggleCircleUnselected")
 frame.Parent = instance
@@ -7401,7 +7627,7 @@ _rt = nil,
 }, index2)
 arg2:AttachRight(function(arg5, arg6)
 return fn38(obj, arg5, arg6)
-end, 32, nil, arg3)
+end, 34, nil, arg3)
 return obj
 end
 index2.Set = function(arg, value, arg2)
@@ -7520,7 +7746,7 @@ textLabel.BackgroundTransparency = 1
 textLabel.Position = UDim2.fromScale(0, v86[101])
 textLabel.BorderSizePixel = v86[186]
 textLabel.AutomaticSize = Enum.AutomaticSize.XY
-textLabel.TextSize = 16
+textLabel.TextSize = 11
 arg2.Batch:Bind(textLabel, v86[167], "TextColor")
 textLabel.Parent = textButton
 local textButton2 = Instance.new("TextButton")
@@ -9214,7 +9440,7 @@ textLabel.BorderSizePixel = 0
 textLabel.AnchorPoint = Vector2.new(0, v86[101])
 textLabel.Position = UDim2.fromScale(0, 0.5)
 textLabel.AutomaticSize = Enum.AutomaticSize.XY
-textLabel.TextSize = 16
+textLabel.TextSize = 11
 textLabel.Text = v120
 textLabel.FontFace = v116.SemiBold
 textLabel.TextColor3 = titleColor
@@ -12150,7 +12376,7 @@ return ad.c
 end
 end
 do
-local function fn35()local I,W= tbl17 .f(), tbl17 .ad(); tbl17 .a(); tbl17 .r();local l={};l.__index=l;local N={AutoSave=false,AutoSaveConfigName=nil,AutoLoad=false,AutoLoadConfigName=nil,Keybind="RightShift",Size=nil,Position=nil,KeybindsListPosition=nil,WatermarkPosition=nil,MobileButtonPositions=nil,ShowKeybinds=nil,ShowWatermark=nil,MenuKeybindInList=nil,HideMobileMenuButton=nil,SilentLoad=nil};local function P(a)return(a:gsub("%.json$",""));end;local function a(e)if type(e)~="table"then return nil;end;local c,E=e[1],e[2];if type(c)~="number"or type(E)~="number"then return nil;end;if c~=c or E~=E then return nil;end;return{c,E};end;local function e(c)if type(c)~="table"then return nil;end;local E,p={},false;for T,t in c,nil,nil do if type(T)~="string"or T==""then continue;end;local c=a(t);if c==nil then continue;end;E[T]=c;p=true;end;return p and E or nil;end;local function c(E)local p=table.clone(N);if type(E)~="table"then return p;end;if type(E.AutoSave)=="boolean"then p.AutoSave=E.AutoSave;end;if type(E.AutoSaveConfigName)=="string"then p.AutoSaveConfigName=P(E.AutoSaveConfigName);end;if type(E.AutoLoad)=="boolean"then p.AutoLoad=E.AutoLoad;end;if type(E.AutoLoadConfigName)=="string"then p.AutoLoadConfigName=P(E.AutoLoadConfigName);end;if type(E.Keybind)=="string"then p.Keybind=E.Keybind;end;if type(E.ShowKeybinds)=="boolean"then p.ShowKeybinds=E.ShowKeybinds;end;if type(E.ShowWatermark)=="boolean"then p.ShowWatermark=E.ShowWatermark;end;if type(E.MenuKeybindInList)=="boolean"then p.MenuKeybindInList=E.MenuKeybindInList;end;if type(E.HideMobileMenuButton)=="boolean"then p.HideMobileMenuButton=E.HideMobileMenuButton;end;if type(E.SilentLoad)=="boolean"then p.SilentLoad=E.SilentLoad;end;p.Size=a(E.Size);p.Position=a(E.Position);p.KeybindsListPosition=a(E.KeybindsListPosition);p.WatermarkPosition=a(E.WatermarkPosition);p.MobileButtonPositions=e(E.MobileButtonPositions);return p;end;local function P(a)if type(a)~="table"then return{};end;local e=table.clone(a);a=e.autosave;e.autosave=nil;if type(a)=="string"then e.AutoSave=true;e.AutoSaveConfigName=a;end;a=e.autoload;e.autoload=nil;if type(a)=="string"then e.AutoLoad=true;e.AutoLoadConfigName=a;end;return e;end;local function a(e)if type(e)~="table"then return{};end;local E,p=table.clone(e),{"autoSave","autoSaveConfigName","autoLoad","autoLoadConfigName","keybind","size","position","keybindsListPosition","watermarkPosition","mobileButtonPositions","showKeybinds","showWatermark","menuKeybindInList","hideMobileMenuButton","silentLoad"};for T,T in p,nil,nil do e=string.upper(string.sub(T,1,1))..string.sub(T,2);if E[e]==nil then E[e]=E[T];end;E[T]=nil;end;return E;end;l.new=function(e)return setmetatable({_errorReporter=W.new(),_manager=I.new({DefaultConfig=N,CurrentVersion=3,SavePath=e,Deserialize=c,Migrations={[1]=P,[2]=a}})},l);end;l.Load=function(I)local function T(n)if not I._manager:Exists(n)then return nil;end;local ok,W=pcall(I._manager.LoadFromFile,I._manager,n);if not ok then W={Ok=false,Error={Detail=tostring(W)}};end;return W;end;local W=T("general");if W~=nil and W.Ok then return W.Value;end;if W~=nil then pcall(I._errorReporter.Report,I._errorReporter,W.Error);end;local B=T("general_backup");if B~=nil and B.Ok then return B.Value;end;return I._manager:Reset();end;l.Save=function(I,W)I._manager:SetData(W);local R=I._errorReporter:ReportResult(I._manager:SaveToFile("general"));if R.Ok then pcall(I._manager.SaveToFile,I._manager,"general_backup");end;return R;end;l.Destroy=function(I)I._errorReporter:Destroy();end;return l;end
+local function fn35()local I,W= tbl17 .f(), tbl17 .ad(); tbl17 .a(); tbl17 .r();local l={};l.__index=l;local N={AutoSave=false,AutoSaveConfigName=nil,AutoLoad=false,AutoLoadConfigName=nil,Keybind="KeyCode.Insert",KillKey="KeyCode.F7",Size=nil,Position=nil,KeybindsListPosition=nil,WatermarkPosition=nil,MobileButtonPositions=nil,ShowKeybinds=nil,ShowWatermark=nil,MenuKeybindInList=nil,HideMobileMenuButton=nil,SilentLoad=nil};local function P(a)return(a:gsub("%.json$",""));end;local function a(e)if type(e)~="table"then return nil;end;local c,E=e[1],e[2];if type(c)~="number"or type(E)~="number"then return nil;end;if c~=c or E~=E then return nil;end;return{c,E};end;local function e(c)if type(c)~="table"then return nil;end;local E,p={},false;for T,t in c,nil,nil do if type(T)~="string"or T==""then continue;end;local c=a(t);if c==nil then continue;end;E[T]=c;p=true;end;return p and E or nil;end;local function c(E)local p=table.clone(N);if type(E)~="table"then return p;end;if type(E.AutoSave)=="boolean"then p.AutoSave=E.AutoSave;end;if type(E.AutoSaveConfigName)=="string"then p.AutoSaveConfigName=P(E.AutoSaveConfigName);end;if type(E.AutoLoad)=="boolean"then p.AutoLoad=E.AutoLoad;end;if type(E.AutoLoadConfigName)=="string"then p.AutoLoadConfigName=P(E.AutoLoadConfigName);end;if type(E.Keybind)=="string"then p.Keybind=E.Keybind;end;if type(E.KillKey)=="string"then p.KillKey=E.KillKey;end;if type(E.ShowKeybinds)=="boolean"then p.ShowKeybinds=E.ShowKeybinds;end;if type(E.ShowWatermark)=="boolean"then p.ShowWatermark=E.ShowWatermark;end;if type(E.MenuKeybindInList)=="boolean"then p.MenuKeybindInList=E.MenuKeybindInList;end;if type(E.HideMobileMenuButton)=="boolean"then p.HideMobileMenuButton=E.HideMobileMenuButton;end;if type(E.SilentLoad)=="boolean"then p.SilentLoad=E.SilentLoad;end;p.Size=a(E.Size);p.Position=a(E.Position);p.KeybindsListPosition=a(E.KeybindsListPosition);p.WatermarkPosition=a(E.WatermarkPosition);p.MobileButtonPositions=e(E.MobileButtonPositions);return p;end;local function P(a)if type(a)~="table"then return{};end;local e=table.clone(a);a=e.autosave;e.autosave=nil;if type(a)=="string"then e.AutoSave=true;e.AutoSaveConfigName=a;end;a=e.autoload;e.autoload=nil;if type(a)=="string"then e.AutoLoad=true;e.AutoLoadConfigName=a;end;return e;end;local function a(e)if type(e)~="table"then return{};end;local E,p=table.clone(e),{"autoSave","autoSaveConfigName","autoLoad","autoLoadConfigName","keybind","size","position","keybindsListPosition","watermarkPosition","mobileButtonPositions","showKeybinds","showWatermark","menuKeybindInList","hideMobileMenuButton","silentLoad"};for T,T in p,nil,nil do e=string.upper(string.sub(T,1,1))..string.sub(T,2);if E[e]==nil then E[e]=E[T];end;E[T]=nil;end;return E;end;l.new=function(e)return setmetatable({_errorReporter=W.new(),_manager=I.new({DefaultConfig=N,CurrentVersion=3,SavePath=e,Deserialize=c,Migrations={[1]=P,[2]=a}})},l);end;l.Load=function(I)local function T(n)if not I._manager:Exists(n)then return nil;end;local ok,W=pcall(I._manager.LoadFromFile,I._manager,n);if not ok then W={Ok=false,Error={Detail=tostring(W)}};end;return W;end;local W=T("general");if W~=nil and W.Ok then return W.Value;end;if W~=nil then pcall(I._errorReporter.Report,I._errorReporter,W.Error);end;local B=T("general_backup");if B~=nil and B.Ok then return B.Value;end;return I._manager:Reset();end;l.Save=function(I,W)I._manager:SetData(W);local R=I._errorReporter:ReportResult(I._manager:SaveToFile("general"));if R.Ok then pcall(I._manager.SaveToFile,I._manager,"general_backup");end;return R;end;l.Destroy=function(I)I._errorReporter:Destroy();end;return l;end
 tbl17.ae = function()
 local ae = tbl17.cache.ae
 if not ae then
@@ -12172,8 +12398,8 @@ local index2 = {}
 index2.__index = index2
 local function createScrollingFrame(arg, parent, arg2)
 local scrollingFrame = Instance.new("ScrollingFrame")
-scrollingFrame.ScrollBarImageTransparency = 1
-scrollingFrame.ScrollBarThickness = 0
+scrollingFrame.ScrollBarImageTransparency = 0
+scrollingFrame.ScrollBarThickness = 4
 scrollingFrame.Size = UDim2.fromScale(v86[63], v86[63])
 scrollingFrame.Selectable = v86[153]
 scrollingFrame.BackgroundTransparency = 1
@@ -12210,8 +12436,8 @@ uiListLayout.VerticalFlex = Enum.UIFlexAlignment.Fill
 uiListLayout.Parent = parent
 local scrollingFrame = Instance.new("ScrollingFrame")
 scrollingFrame.Visible = false
-scrollingFrame.ScrollBarImageTransparency = 1
-scrollingFrame.ScrollBarThickness = 0
+scrollingFrame.ScrollBarImageTransparency = 0
+scrollingFrame.ScrollBarThickness = 4
 scrollingFrame.Size = UDim2.fromScale(1, 1)
 scrollingFrame.Selectable = v86[153]
 scrollingFrame.BackgroundTransparency = 1
@@ -14922,10 +15148,10 @@ snl.BackgroundTransparency = 1
 snl.AnchorPoint = Vector2.new(0.5, 0.5)
 snl.Position = UDim2.fromScale(0.5, 0.5)
 snl.Size = UDim2.fromScale(1.5, 0.8)
-snl.Font = Enum.Font.Creepster
+snl.Font = Enum.Font.GothamBold
 snl.Text = "OW"
 snl.TextScaled = true
-snl.TextColor3 = Color3.fromRGB(205, 40, 85)
+snl.TextColor3 = Color3.fromRGB(27, 124, 255)
 local snlStroke = Instance.new("UIStroke")
 snlStroke.Color = Color3.fromRGB(20, 4, 12)
 snlStroke.Thickness = 1.5
@@ -15057,14 +15283,14 @@ local v121 = arg3:Extend()
 local v122 = v120.newBatch(v121)
 local v123 = v117.get()
 local outerInset = v123.Page.OuterInset
-local n = v123.Rail.Width + outerInset
+local n = outerInset
 local v124 = arg2.Panel:AddButton(v121, { Label = arg4.Label, Icon = arg4.Icon or "rbxassetid://108815781932261" })
 local canvasGroup = Instance.new("CanvasGroup")
 canvasGroup.BackgroundTransparency = 1
 canvasGroup.GroupTransparency = v86[186]
 canvasGroup.Visible = false
-canvasGroup.Position = UDim2.fromOffset(n, outerInset)
-canvasGroup.Size = UDim2.new(1, -n - outerInset, 1, -outerInset * 2)
+canvasGroup.Position = UDim2.fromOffset(n, 100)
+canvasGroup.Size = UDim2.new(1, -n - outerInset, 1, -110)
 canvasGroup.BorderSizePixel = v86[186]
 canvasGroup.Parent = arg2.MenuFrame
 local obj = setmetatable({
@@ -15164,9 +15390,9 @@ local v121 = arg
 assert(arg._grid == nil, "Tab:AddTab() cannot be used on a tab that has a Grid")
 if not arg._pages then
 arg._pages = true
-local width = v117.get().Rail.Width
-arg._page.Size = UDim2.new(1, -width, v86[63], 0)
-arg._page.Position = UDim2.fromOffset(width, 0)
+local inset = v117.get().Page.OuterInset
+arg._page.Size = UDim2.new(1, -inset*2, 1, -110)
+arg._page.Position = UDim2.fromOffset(inset, 100)
 local v122 = v119.create(arg._menu, arg._batch, arg._page, arg._trove, arg.Label, arg.Description)
 arg._header = v122
 arg._subtabs = v122.Subtabs
@@ -15445,7 +15671,7 @@ textLabel.BackgroundTransparency = 1
 textLabel.Position = UDim2.fromScale(0, 0.5)
 textLabel.BorderSizePixel = 0
 textLabel.AutomaticSize = Enum.AutomaticSize.XY
-textLabel.TextSize = 16
+textLabel.TextSize = 11
 arg:Bind(textLabel, v86[167], "Unselected")
 textLabel.Parent = parent
 local uiPadding = Instance.new("UIPadding")
@@ -15462,7 +15688,7 @@ textLabel.BackgroundTransparency = 1
 textLabel.Position = UDim2.fromScale(0, 0.5)
 textLabel.BorderSizePixel = 0
 textLabel.AutomaticSize = Enum.AutomaticSize.XY
-textLabel.TextSize = 16
+textLabel.TextSize = 11
 arg:Bind(textLabel, "TextColor3", "TextColor")
 textLabel.Parent = parent
 local instance = Instance.new(v86[113])
@@ -15494,10 +15720,10 @@ local snl = Instance.new("TextLabel")
 snl.Name = "SNLLogo"
 snl.BackgroundTransparency = 1
 snl.Size = UDim2.fromScale(1, 1)
-snl.Font = Enum.Font.Creepster
+snl.Font = Enum.Font.GothamBold
 snl.Text = "OW"
 snl.TextScaled = true
-snl.TextColor3 = Color3.fromRGB(205, 40, 85)
+snl.TextColor3 = Color3.fromRGB(27, 124, 255)
 local snlStroke = Instance.new("UIStroke")
 snlStroke.Color = Color3.fromRGB(20, 4, 12)
 snlStroke.Thickness = 1
@@ -15815,216 +16041,88 @@ frame2.Parent = menuFrame
 trove:Connect(frame2.InputBegan, fn39)
 end
 end
-index2.new = function(arg, parent, arg2, arg3)
-local v124 = arg2:Extend()
-local v125 = v121.newBatch(v124)
-local frame = Instance.new("Frame")
-frame.AnchorPoint = Vector2.new(0.5, 0.5)
-frame.BackgroundTransparency = 0
-frame.Position = UDim2.fromScale(v86[101], 0.5)
-frame.Size = arg3.Size or v123.resolveDefaultSize()
-frame.BorderSizePixel = v86[186]
-frame.Active = true
-frame.Visible = false
-v125:Bind(frame, "BackgroundColor3", "Background")
-frame.Parent = parent
-local v126 = v116.get()
-local instance = Instance.new(v86[92])
-instance.BackgroundTransparency = 1
-instance.Text = ""
-instance.Size = UDim2.new(v86[63], 0, v86[186], 20)
-if v126.IsCompact then
-instance.Size = UDim2.fromOffset(v126.Rail.Width, v126.Rail.HeaderHeight)
+index2.new = function(menu,parent,owner,options)
+local UI=K.MatrixUI
+local trove=owner:Extend()
+local batch=v121.newBatch(trove)
+local size=v123.resolveDefaultSize()
+local state=menu:GetStateData()
+if state and type(state.Size)=="table" and #state.Size>=2 then
+local w,h=v123.clampSizeToViewport(state.Size[1],state.Size[2]);size=UDim2.fromOffset(w,h)
 end
-instance.Modal = true
-instance.ZIndex = 50
-instance.AutoButtonColor = false
-instance.Parent = frame
-if v117.Scale ~= 1 then
-local uiScale = Instance.new("UIScale")
-uiScale.Scale = v117.Scale
-uiScale.Parent = frame
+local x,y=v123.centeredInParent(parent,size.X.Offset,size.Y.Offset)
+if state and type(state.Position)=="table" and #state.Position>=2 then
+x,y=v123.clampPositionToParent(parent,state.Position[1],state.Position[2],size.X.Offset,size.Y.Offset)
 end
-local instance2 = Instance.new(v86[85])
-instance2.Transparency = v86[84]
-v125:Bind(instance2, v86[27], "Outline")
-instance2.Parent = frame
-v115.addGlow(v125, frame, { Amount = 5, DampingFactor = v86[84] })
-local size = frame.Size
-local stateData = arg:GetStateData()
-local size2 = stateData and stateData.Size
-if type(size2) == "table" and #size2 >= 2 then
-local v127, v128 = v123.clampSizeToViewport(size2[1], size2[2])
-size = UDim2.fromOffset(v127, v128)
+local frame=UI.Create("Frame",{Name="OahtwareMainMenu",Size=size,Position=UDim2.fromOffset(x,y),BackgroundTransparency=0.06,BorderSizePixel=0,Visible=false,Active=true},parent)
+batch:Bind(frame,"BackgroundColor3","Background")
+trove:Add(frame)
+UI.Corner(frame,3)
+local stroke=UI.Create("UIStroke",{Thickness=1},frame);batch:Bind(stroke,"Color","Outline")
+local header=UI.Create("Frame",{Name="Header",BackgroundTransparency=1,Size=UDim2.new(1,0,0,58),Active=true},frame)
+UI.Logo(header,14,15,2.5,3)
+local title=UI.Text(header,"RIVALS",{Position=UDim2.fromOffset(142,24),Size=UDim2.fromOffset(140,18),TextSize=10,TextColor3=UI.Colors.Muted})
+local home=UI.Button(header,"⌂",{Name="LauncherButton",BackgroundTransparency=1,TextSize=20,Position=UDim2.new(1,-88,0,13),Size=UDim2.fromOffset(25,30)})
+local gear=UI.Button(header,"⚙",{Name="GearButton",BackgroundTransparency=1,TextSize=23,Position=UDim2.new(1,-58,0,13),Size=UDim2.fromOffset(25,30)})
+local close=UI.Button(header,"×",{Name="CloseButton",BackgroundTransparency=1,TextSize=22,Position=UDim2.new(1,-29,0,13),Size=UDim2.fromOffset(23,30)})
+trove:Connect(close.MouseButton1Click,function()menu:SetVisible(false)end)
+local scroll=UI.Create("ScrollingFrame",{Name="MainTabs",Position=UDim2.fromOffset(3,60),Size=UDim2.new(1,-6,0,32),BackgroundTransparency=1,BorderSizePixel=0,CanvasSize=UDim2.new(),AutomaticCanvasSize=Enum.AutomaticSize.X,ScrollingDirection=Enum.ScrollingDirection.X,ScrollBarThickness=0,ElasticBehavior=Enum.ElasticBehavior.Never},frame)
+local layout=UI.Create("UIListLayout",{FillDirection=Enum.FillDirection.Horizontal,SortOrder=Enum.SortOrder.LayoutOrder},scroll)
+local buttons={}
+local panel={}
+local function reflow()
+title.Visible=frame.AbsoluteSize.X>=440
+local width=math.max(78,math.floor(math.max(0,frame.AbsoluteSize.X-6)/math.max(1,#buttons)))
+for _,entry in ipairs(buttons) do entry.Button.Size=UDim2.fromOffset(width,30) end
 end
-local offset = size.X.Offset
-local offset2 = size.Y.Offset
-stateData = stateData and stateData.Position
-local udim2
-if type(stateData) == "table" and #stateData >= 2 then
-local v127, v128 = v123.clampPositionToParent(frame, stateData[1], stateData[2], offset, offset2)
-udim2 = UDim2.fromOffset(v127, v128)
-else
-local v127, v128 = v123.centeredInParent(frame, offset, offset2)
-udim2 = UDim2.fromOffset(v127, v128)
+function panel:AddButton(buttonTrove,data)
+local b=UI.Button(scroll,data.Label,{Name=data.Label.."Tab",BackgroundTransparency=1,Size=UDim2.fromOffset(90,30),LayoutOrder=#buttons+1,TextSize=10})
+local glow=UI.Create("Frame",{Name="Glow",BackgroundTransparency=0.94,BorderSizePixel=0,Size=UDim2.fromScale(1,1),Visible=false,ZIndex=b.ZIndex},b)
+batch:Bind(glow,"BackgroundColor3","Accent")
+UI.Create("UIGradient",{Rotation=90,Transparency=NumberSequence.new(1,0.8)},glow)
+local line=UI.Create("Frame",{Name="TabLine",BorderSizePixel=0,Position=UDim2.new(0,0,1,-2),Size=UDim2.new(1,0,0,2),Visible=false},b)
+batch:Bind(line,"BackgroundColor3","Accent")
+local entry={Button=b,Clicked=buttonTrove:Add(tbl17.g().new()),_selected=false}
+function entry:SetSelected(selected)
+self._selected=selected;glow.Visible=selected;line.Visible=selected
+b.TextColor3=selected and UI.Colors.White or UI.Colors.Muted
 end
-frame.Size = size
-frame.AnchorPoint = Vector2.new(0, 0)
-frame.Position = udim2
-local uiCorner = Instance.new("UICorner")
-uiCorner.CornerRadius = UDim.new(0, 6)
-uiCorner.Parent = frame
-local instance3 = Instance.new(v86[128])
-instance3.Position = UDim2.new(0, 0, 1, -8)
-instance3.Size = UDim2.new(1, v86[186], 0, 8)
-instance3.BorderSizePixel = 0
-instance3.BackgroundColor3 = Color3.fromRGB(v86[108], 255, v86[108])
-instance3.Parent = frame
-local uiGradient = Instance.new("UIGradient")
-uiGradient.Rotation = v86[45]
-v125:BindGradient(uiGradient, { "Background", "GradientDeep" })
-uiGradient.Parent = instance3
-local frame2 = Instance.new("Frame")
-frame2.BackgroundTransparency = 1
-frame2.Position = UDim2.new(0, 0, 0, 0)
-frame2.Size = UDim2.new(1, 0, v86[186], 5)
-frame2.BorderSizePixel = v86[186]
-frame2.ZIndex = frame.ZIndex + 1
-frame2.Parent = frame
-local instance4 = Instance.new(v86[128])
-instance4.BackgroundTransparency = 0.08
-instance4.Position = UDim2.new(0, v86[186], 0, 0)
-instance4.Size = UDim2.new(1, 0, v86[186], 1)
-instance4.BorderSizePixel = 0
-instance4.ZIndex = frame2.ZIndex
-v125:Bind(instance4, "BackgroundColor3", "Accent")
-instance4.Parent = frame2
-local uiGradient2 = Instance.new("UIGradient")
-local numberSequence = NumberSequence.new
-local tbl18 = {}
-local v127 = NumberSequenceKeypoint.new(0, 1)
-local v128 = NumberSequenceKeypoint.new(0.06, 0.35)
-local v129 = NumberSequenceKeypoint.new(v86[101], v86[186])
-local v130 = NumberSequenceKeypoint.new(0.94, 0.35)
-local new = NumberSequenceKeypoint.new
-local v131 = v86[63]
-local v132 = v86[63]
-tbl18[1] = v127
-tbl18[2] = v128
-tbl18[3] = v129
-tbl18[4] = v130
-do
-local values = table.pack(new(v131, v132))
-table.move(values, 1, values.n, 5, tbl18)
+buttonTrove:Add(b)
+buttonTrove:Connect(b.MouseButton1Click,function()entry.Clicked:Fire()end)
+buttons[#buttons+1]=entry
+reflow()
+return entry
 end
-uiGradient2.Transparency = numberSequence(tbl18)
-uiGradient2.Parent = instance4
-local uiStroke = Instance.new("UIStroke")
-uiStroke.Transparency = 0.78
-v125:Bind(uiStroke, "Color", "Outline")
-uiStroke.Parent = instance4
-v115.addGlow(v125, instance4, { Amount = 2, DampingFactor = 0.78 })
-local v133 = v119.new(arg, frame, v124, v125, arg3.Icon)
-local width = v116.get().Rail.Width
-local frame3 = Instance.new("Frame")
-frame3.BackgroundTransparency = 1
-frame3.Position = UDim2.fromOffset(width, v86[186])
-frame3.Size = UDim2.new(1, -width, 1, 0)
-frame3.BorderSizePixel = 0
-v125:Bind(frame3, "BackgroundColor3", "Background")
-frame3.Parent = frame
-local uiCorner2 = Instance.new("UICorner")
-uiCorner2.CornerRadius = UDim.new(0, v86[12])
-uiCorner2.Parent = frame3
-local uiStroke2 = Instance.new("UIStroke")
-uiStroke2.Parent = frame3
-v125:Bind(uiStroke2, "Color", "Outline")
-local obj = setmetatable({
-_trove = v124,
-_menu = arg,
-_batch = v125,
-Title = arg3.Title,
-Icon = arg3.Icon,
-Size = size,
-Open = v86[153],
-MenuFrame = frame,
-Panel = v133,
-PageHolder = frame3,
-ActiveTab = nil,
-_modalButton = instance,
-_menuOpenPosition = udim2,
-}, index2)
-v124:Connect(arg:MakeDraggable(frame, v124, { OnDragEnd = function(arg4)
-fn36(arg, arg4)
-end }).DragContinue, function()
-obj._menuOpenPosition = frame.Position
-end)
-local uiDragDetector = Instance.new("UIDragDetector")
-uiDragDetector.DragStyle = Enum.UIDragDetectorDragStyle.TranslatePlane
-uiDragDetector.ResponseStyle = Enum.UIDragDetectorResponseStyle.CustomOffset
-uiDragDetector.Parent = instance
-local position = nil
-v124:Connect(uiDragDetector.DragStart, function()
-position = frame.Position
-end)
-v124:Connect(uiDragDetector.DragContinue, function()
-local v134 = position
-if v134 == nil then
-return
+function panel:MoveIndicator(button)
+tbl17.am().scrollIntoView(scroll,button,"X")
 end
-local dragUDim2 = uiDragDetector.DragUDim2
-frame.Position = UDim2.fromOffset(math.round(v134.X.Offset + dragUDim2.X.Offset), math.round(v134.Y.Offset + dragUDim2.Y.Offset))
-v122.clampGuiToViewport(frame)
-obj._menuOpenPosition = frame.Position
-end)
-v124:Connect(uiDragDetector.DragEnd, function()
-position = nil
-v122.clampGuiToViewport(frame)
-obj._menuOpenPosition = frame.Position
-fn36(arg, frame.Position)
+trove:Connect(frame:GetPropertyChangedSignal("AbsoluteSize"),reflow)
+local holder=UI.Create("Frame",{Name="PageHolder",BackgroundTransparency=1,Position=UDim2.fromOffset(10,100),Size=UDim2.new(1,-20,1,-110)},frame)
+local modal=UI.Button(header,"",{Name="ModalCapture",BackgroundTransparency=1,Size=UDim2.fromOffset(1,1),Modal=false,Visible=true})
+local obj=setmetatable({_trove=trove,_menu=menu,_batch=batch,Title=options.Title,Icon=options.Icon,Size=size,Open=false,
+MenuFrame=frame,Panel=panel,PageHolder=holder,ActiveTab=nil,_modalButton=modal,_menuOpenPosition=frame.Position,
+_gearButton=gear,_homeButton=home,_titleLabel=title},index2)
+UI.Drag(header,frame,trove,function(position)
+v122.clampGuiToViewport(frame);obj._menuOpenPosition=frame.Position;fn36(menu,frame.Position)
 end)
 fn37(obj)
-local v134 = v124:Extend()
-local v135 = nil
-v122.connectCurrentCameraViewport(v124, function(arg4)
-if arg4 == nil then
-v134:Clean()
-v135 = nil
-return
-end
-if arg4 == v135 then
-return
-end
-v135 = arg4
-v134:Clean()
-v134:Add(task.defer(function()
-local size3 = frame.Size
-local v136, v137 = v123.clampSizeToViewport(size3.X.Offset, size3.Y.Offset)
-if v136 ~= size3.X.Offset or v137 ~= size3.Y.Offset then
-local udim22 = UDim2.fromOffset(v136, v137)
-frame.Size = udim22
-obj.Size = udim22
-end
-local position2 = frame.Position
-local v138, v139 = v123.clampPositionToParent(frame, position2.X.Offset, position2.Y.Offset, v136, v137)
-if v138 ~= position2.X.Offset or v139 ~= position2.Y.Offset then
-local udim22 = UDim2.fromOffset(v138, v139)
-frame.Position = udim22
-obj._menuOpenPosition = udim22
-end
+local viewportTrove=trove:Extend()
+v122.connectCurrentCameraViewport(trove,function(viewport)
+if not viewport then return end
+viewportTrove:Clean()
+viewportTrove:Add(task.defer(function()
+if frame.Parent==nil then return end
+local w,h=v123.clampSizeToViewport(frame.Size.X.Offset,frame.Size.Y.Offset)
+frame.Size=UDim2.fromOffset(w,h);obj.Size=frame.Size
+v122.clampGuiToViewport(frame);obj._menuOpenPosition=frame.Position
 end))
 end)
-v124:Connect(arg.VisibilityChanged, function(arg4)
-if not arg4 then
-return
-end
-local activeTab = obj.ActiveTab
-if activeTab ~= nil then
-activeTab:_FlushPendingOpen()
-end
+trove:Connect(menu.VisibilityChanged,function(visible)
+if visible and obj.ActiveTab then obj.ActiveTab:_FlushPendingOpen() end
 end)
 return obj
 end
+
 index2.AddTab = function(arg, arg2)
 return v120.new(arg._menu, arg, arg._trove, arg2)
 end
@@ -16039,6 +16137,7 @@ return true
 end
 index2.SetTitle = function(arg, title)
 arg.Title = title
+if arg._titleLabel then arg._titleLabel.Text=title end
 end
 index2.Destroy = function(arg)
 arg.MenuFrame:Destroy()
@@ -16100,7 +16199,7 @@ Weight = Enum.FontWeight.Regular,
 Style = Enum.FontStyle.Normal,
 },
 }
-local font = Font.fromEnum(Enum.Font.SourceSans)
+local font = Font.fromEnum(Enum.Font.GothamBold)
 local index2 = {
 Order = { "Minecraftia", "Proggy Clean", v86[125], "Arial", v86[24], "Ubuntu", "Inconsolata" },
 }
@@ -16110,7 +16209,7 @@ return arg == Enum.FontStyle.Italic and "italic" or "normal"
 end
 local function fn37(arg, arg2)
 return v116.new(function(arg3)
-local str7 = string.format("%s/%s", "kiciarebuild/fonts", tostring(arg2.FileName))
+local str7 = string.format("%s/%s", "oahtware/fonts", tostring(arg2.FileName))
 if not isfile(str7) then
 local v120, v121 = v107(function()
 return game:HttpGet(arg2.Url)
@@ -16142,7 +16241,7 @@ local tbl20 = {
 name = arg,
 faces = { { name = "Regular", weight = arg2.Weight.Value, style = fn36(arg2.Style), assetId = v121 } },
 }
-local str8 = string.format("%s/%s.json", "kiciarebuild/fonts", tostring(arg))
+local str8 = string.format("%s/%s.json", "oahtware/fonts", tostring(arg))
 local v122, v123 = v107(writefile, str8, v119:JSONEncode(tbl20))
 if not v122 then
 local v124 = tostring
@@ -16169,7 +16268,7 @@ arg._initialized = true
 for k, v120 in tbl18, nil, nil do
 arg._fontByName[k] = Font.fromEnum(v120)
 end
-v118("kiciarebuild/fonts")
+v118("oahtware/fonts")
 local tbl20 = {}
 local flag19 = true
 for k, v120 in tbl19, nil, nil do
@@ -17017,6 +17116,8 @@ return chrome
 end
 local function createScreenGui(displayOrder, enabled)
 local screenGui = Instance.new("ScreenGui")
+screenGui.Name = "Oahtware_" .. tostring(displayOrder)
+screenGui.ResetOnSpawn = false
 screenGui.Enabled = enabled
 screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 screenGui.IgnoreGuiInset = true
@@ -17076,7 +17177,7 @@ local v138 = createScreenGui(v86[91], true)
 local v139 = createScreenGui(110, false)
 local v140 = v136:Add(v127.new())
 local v141 = v122.new(v136, v139, v140)
-local Default = semiBold
+local Default = Font.fromEnum(Enum.Font.GothamBold)
 if arg.ResolveFont ~= nil then
 Default = arg.ResolveFont("Default")
 end
@@ -17089,7 +17190,7 @@ ConfigVersion = arg.ConfigVersion or v86[63],
 Fonts = { Main = Default },
 Visible = false,
 Dragging = false,
-Keybind = Enum.KeyCode.RightShift,
+Keybind = Enum.KeyCode.Insert,
 AccentChanged = v136:Add(v127.new()),
 FontChanged = v136:Add(v127.new()),
 VisibilityChanged = v140,
@@ -18596,7 +18697,7 @@ return bi.c
 end
 end
 do
-local function fn35() tbl17 .a5();return{ColorAnimations={Entries= tbl17 .i().atomic({})},Notifications={Enabled=true,Side="TopLeft",Size=15,Font="Inconsolata",Offset=0},Theme={Accent=Color3.fromRGB(190,28,72),Outline=Color3.fromRGB(58,16,40),Background=Color3.fromRGB(8,4,11),ElementBackground=Color3.fromRGB(15,7,18),TabButtonSelected=Color3.fromRGB(66,16,44),Unselected=Color3.fromRGB(104,76,94),TextColor=Color3.fromRGB(222,200,216),ToggleCircleUnselected=Color3.fromRGB(88,48,72),ToggleBackgroundUnselected=Color3.fromRGB(22,10,20)},AutoExecuteScript={Enabled=false}};end
+local function fn35() tbl17 .a5();return{ColorAnimations={Entries= tbl17 .i().atomic({})},Notifications={Enabled=true,Side="TopLeft",Size=15,Font="Inconsolata",Offset=0},Theme={Accent=Color3.fromRGB(27,124,255),Outline=Color3.fromRGB(52,72,106),Background=Color3.fromRGB(24,34,46),ElementBackground=Color3.fromRGB(30,42,56),TabButtonSelected=Color3.fromRGB(51,92,150),Unselected=Color3.fromRGB(140,144,153),TextColor=Color3.fromRGB(255,255,255),ToggleCircleUnselected=Color3.fromRGB(140,144,153),ToggleBackgroundUnselected=Color3.fromRGB(21,29,40)},AutoExecuteScript={Enabled=false}};end
 tbl17.bj = function()
 local bj = tbl17.cache.bj
 if not bj then
@@ -39908,7 +40009,7 @@ tbl17.g()
 tbl17.eE()
 local v117 = tbl17.e2()
 local v118 = tbl17.k()
-local str7 = string.format("%s/states", "kiciarebuild/rivals/cosmetics")
+local str7 = string.format("%s/states", "oahtware/rivals/cosmetics")
 local tbl18 = {
 Version = v86[56],
 PresetName = nil,
@@ -39976,7 +40077,7 @@ _configManager = v115.new({
 DefaultConfig = v120,
 CurrentVersion = v86[56],
 Migrations = { fn36 },
-SavePath = "kiciarebuild/rivals/cosmetics",
+SavePath = "oahtware/rivals/cosmetics",
 Deserialize = fn38,
 }),
 _stateConfig = v119,
@@ -40371,7 +40472,7 @@ local function fn38(arg)
 return v116.new(function(arg2, arg3)
 local v119 = str7(arg)
 local str8 = fn36(arg) or "ogg"
-local str9 = string.format("%s/%s.%s", "kiciarebuild/cache", tostring(v119), tostring(str8))
+local str9 = string.format("%s/%s.%s", "oahtware/cache", tostring(v119), tostring(str8))
 if not isfile(str9) then
 local v120, v121 = v107(function()
 return game:HttpGet(arg)
@@ -40381,7 +40482,7 @@ local v122 = tostring
 arg3(string.format("failed requesting '%s': %s", tostring(arg), v122(v121)))
 return
 end
-local cache = v118("kiciarebuild/cache")
+local cache = v118("oahtware/cache")
 if not cache.Ok then
 arg3(string.format("failed ensuring folder path: %s", tostring(cache.Error.Detail)))
 return
@@ -40484,7 +40585,7 @@ local v120 = tbl17.ay()
 local v121 = tbl17.a()
 local v122 = tbl17.g()
 local v123 = cloneref(game:GetService("ContentProvider"))
-local str7 = string.format("%s/%s", "kiciarebuild", "image_storage.json")
+local str7 = string.format("%s/%s", "oahtware", "image_storage.json")
 local function fn36(arg)
 return arg:match("^%s*(.-)%s*$") or ""
 end
@@ -40521,7 +40622,7 @@ index2.new = function()
 local v124 = v119.new()
 local tbl18 = {
 _errorReporter = v124,
-_configManager = v116.new({ DefaultConfig = v118, CurrentVersion = v86[63], SavePath = "kiciarebuild", Deserialize = fn37 }),
+_configManager = v116.new({ DefaultConfig = v118, CurrentVersion = v86[63], SavePath = "oahtware", Deserialize = fn37 }),
 _customAssets = v117.new(),
 _data = table.clone(v118),
 _names = {},
@@ -41211,12 +41312,12 @@ local tbl18 = {}
 local flag19 = false
 local function fn41(arg, arg2)
 if not flag19 then
-if not v115("kiciarebuild/rivals/crosshair_textures").Ok then
+if not v115("oahtware/rivals/crosshair_textures").Ok then
 return false
 end
 flag19 = true
 end
-local str7 = string.format("%s/%s.png", "kiciarebuild/rivals/crosshair_textures", tostring(arg))
+local str7 = string.format("%s/%s.png", "oahtware/rivals/crosshair_textures", tostring(arg))
 if v107(writefile, str7, arg2) then
 local v117, v118 = v107(getcustomasset, str7)
 if v117 and type(v118) == "string" then
@@ -46951,7 +47052,7 @@ local v121 = tbl17.a()
 tbl17.gt()
 local v122 = tbl17.g()
 local v123 = cloneref(game:GetService("ContentProvider"))
-local str7 = string.format("%s/%s", "kiciarebuild", "sfx_sounds.json")
+local str7 = string.format("%s/%s", "oahtware", "sfx_sounds.json")
 local function fn36(arg)
 return arg:match("^%s*(.-)%s*$") or ""
 end
@@ -46987,7 +47088,7 @@ index2.new = function()
 local v124 = v119.new()
 local tbl18 = {
 _errorReporter = v124,
-_configManager = v116.new({ DefaultConfig = v118, CurrentVersion = 1, SavePath = "kiciarebuild", Deserialize = fn37 }),
+_configManager = v116.new({ DefaultConfig = v118, CurrentVersion = 1, SavePath = "oahtware", Deserialize = fn37 }),
 _customAssets = v117.new(),
 _data = table.clone(v118),
 _names = {},
@@ -47134,7 +47235,7 @@ local v115 = tbl17.a()
 tbl17.gv()
 local v116 = tbl17.bG()
 local v117 = cloneref(game:GetService("HttpService"))
-local str7 = string.format("%s/cache.json", "kiciarebuild/rivals/esp_images")
+local str7 = string.format("%s/cache.json", "oahtware/rivals/esp_images")
 local tbl18 = { ".png", ".jpg", ".jpeg", ".webp", ".bmp" }
 local function fn36(arg, arg2)
 if not isfile(arg) then
@@ -47231,8 +47332,8 @@ while v86[34] do
 end
 end
 end
-if type(listfiles) == "function" and isfolder("kiciarebuild/rivals/esp_images") then
-local v118, v119 = v107(listfiles, "kiciarebuild/rivals/esp_images")
+if type(listfiles) == "function" and isfolder("oahtware/rivals/esp_images") then
+local v118, v119 = v107(listfiles, "oahtware/rivals/esp_images")
 if v118 and type(v119) == "table" then
 for _, v120 in v119, nil, nil do
 local v121 = v86[165]
@@ -47257,7 +47358,7 @@ end
 end
 return {
 MigrateSounds = function(arg)
-local json = fn36("kiciarebuild/rivals/custom_sounds.json", "MigrateSounds")
+local json = fn36("oahtware/rivals/custom_sounds.json", "MigrateSounds")
 if not json.Ok then
 return json
 end
@@ -49588,7 +49689,7 @@ local asset = gca(name)
 pcall(function() game:GetService("ContentProvider"):PreloadAsync({ asset }) end)
 return asset
 end
-local str7 = string.format("%s/%s", "kiciarebuild/rivals", "skyboxes.json")
+local str7 = string.format("%s/%s", "oahtware/rivals", "skyboxes.json")
 local tbl18 = {
 SkyboxBk = "string",
 SkyboxDn = v86[165],
@@ -49669,7 +49770,7 @@ _errorReporter = v117.new(),
 _configManager = v115.new({
 DefaultConfig = v116,
 CurrentVersion = v86[63],
-SavePath = "kiciarebuild/rivals",
+SavePath = "oahtware/rivals",
 Deserialize = fn39,
 }),
 _data = table.clone(v116),
@@ -54380,7 +54481,7 @@ return ii.c
 end
 end
 do
-local function fn35()local I,W,N,P= tbl17 .aU(), tbl17 .gR(), tbl17 .aW(), tbl17 .aY(); tbl17 .aE(); tbl17 .hN();local a,e,c,E,p,T,t,x,S= tbl17 .h0(), tbl17 .h7(), tbl17 .h8(), tbl17 .h9(), tbl17 .ia(), tbl17 .ib(), tbl17 .ic(), tbl17 .id(),{Combat="rbxassetid://99199363807265",CameraAim="rbxassetid://83752373575368",SilentAim="rbxassetid://109514269737059",FireAssist="rbxassetid://81854854241463",WeaponHandling="rbxassetid://128279962545721",HitFeedback="rbxassetid://140427675871522",Ragebot="rbxassetid://125012650497883"};return function(J,B)local X=B:AddTab({Label="Combat",Icon=S.Combat,Description="Aim assistance, fire control, weapon handling, feedback, and ragebot."});local H=X:AddTab({Label="Aimbot",Icon=S.CameraAim,Description="Camera-based aim assistance and target locking."});local k,D=H:Grid({Columns=2}),table.clone(I.BuildSpec);D.PinHint="Hold a weapon, then click the pin next to a setting to give that weapon its own value.";a(J.StoreProfiles,e(k,D));D,k=X:AddTab({Label="Silent Aim",Icon=S.SilentAim,Description="Redirect projectiles toward targets without moving the camera."}):Grid({Columns=2}),table.clone(N.BuildSpec);k.PinHint="Hold a weapon, then click the pin next to a setting to give that weapon its own value.";a(J.StoreProfiles,E(D,k));do local okMB,errMB=pcall(function() tbl17.mbUI()(D);end);if not okMB then warn("[Kicia Rebuild] Magic Bullets UI failed to build: "..tostring(errMB));end;end;k=X:AddTab({Label="Ragebot",Icon=S.Ragebot,Description="Aggressive targeting, weapon priority, and evasive movement."}):Grid({Columns=2});do local okRage,errRage=pcall(function() tbl17 .ih()(k);end);if not okRage then warn("[Kicia Rebuild] Ragebot tab failed to build: "..tostring(errRage));end;end;do local okNeb,errNeb=pcall(function() tbl17.nbUI()(k);end);if not okNeb then warn("[Kicia Rebuild] Nebula Counter UI failed to build: "..tostring(errNeb));end;end;D,k=X:AddTab({Label="Fire Assist",Icon=S.FireAssist,Description="Automatic firing and fast camera flicks."}):Grid({Columns=2}),table.clone(P.BuildSpec);k.PinHint="Hold a weapon, then click the pin next to a setting to give that weapon its own value.";a(J.StoreProfiles,p(D,k)); tbl17 .ii()(D,function()H:Open();end);x((X:AddTab({Label="Weapon Handling",Icon=S.WeaponHandling,Description="Aim, firing, cooldown, melee, and grenade behavior."}):Grid({Columns=2})));D,k=X:AddTab({Label="Hit Feedback",Icon=S.HitFeedback,Description="Sound, visual, flash, and notification feedback."}):Grid({Columns=2}),c(B,J.SfxSoundStorage);t(J,D,k);T(J,D,k);do local luaGrid=B:AddTab({Label="Lua",Description="Custom Lua tools."}):Grid({Columns=2});tbl17.rclcUI()(luaGrid);end;end;end
+local function fn35()local I,W,N,P= tbl17 .aU(), tbl17 .gR(), tbl17 .aW(), tbl17 .aY(); tbl17 .aE(); tbl17 .hN();local a,e,c,E,p,T,t,x,S= tbl17 .h0(), tbl17 .h7(), tbl17 .h8(), tbl17 .h9(), tbl17 .ia(), tbl17 .ib(), tbl17 .ic(), tbl17 .id(),{Combat="rbxassetid://99199363807265",CameraAim="rbxassetid://83752373575368",SilentAim="rbxassetid://109514269737059",FireAssist="rbxassetid://81854854241463",WeaponHandling="rbxassetid://128279962545721",HitFeedback="rbxassetid://140427675871522",Ragebot="rbxassetid://125012650497883"};return function(J,B)local X=B:AddTab({Label="Combat",Icon=S.Combat,Description="Aim assistance, fire control, weapon handling, feedback, and ragebot."});local H=X:AddTab({Label="Aimbot",Icon=S.CameraAim,Description="Camera-based aim assistance and target locking."});local k,D=H:Grid({Columns=2}),table.clone(I.BuildSpec);D.PinHint="Hold a weapon, then click the pin next to a setting to give that weapon its own value.";a(J.StoreProfiles,e(k,D));D,k=X:AddTab({Label="Silent Aim",Icon=S.SilentAim,Description="Redirect projectiles toward targets without moving the camera."}):Grid({Columns=2}),table.clone(N.BuildSpec);k.PinHint="Hold a weapon, then click the pin next to a setting to give that weapon its own value.";a(J.StoreProfiles,E(D,k));do local okMB,errMB=pcall(function() tbl17.mbUI()(D);end);if not okMB then warn("[Oahtware] Magic Bullets UI failed to build: "..tostring(errMB));end;end;k=X:AddTab({Label="Ragebot",Icon=S.Ragebot,Description="Aggressive targeting, weapon priority, and evasive movement."}):Grid({Columns=2});do local okRage,errRage=pcall(function() tbl17 .ih()(k);end);if not okRage then warn("[Oahtware] Ragebot tab failed to build: "..tostring(errRage));end;end;do local okNeb,errNeb=pcall(function() tbl17.nbUI()(k);end);if not okNeb then warn("[Oahtware] Nebula Counter UI failed to build: "..tostring(errNeb));end;end;D,k=X:AddTab({Label="Fire Assist",Icon=S.FireAssist,Description="Automatic firing and fast camera flicks."}):Grid({Columns=2}),table.clone(P.BuildSpec);k.PinHint="Hold a weapon, then click the pin next to a setting to give that weapon its own value.";a(J.StoreProfiles,p(D,k)); tbl17 .ii()(D,function()H:Open();end);x((X:AddTab({Label="Weapon Handling",Icon=S.WeaponHandling,Description="Aim, firing, cooldown, melee, and grenade behavior."}):Grid({Columns=2})));D,k=X:AddTab({Label="Hit Feedback",Icon=S.HitFeedback,Description="Sound, visual, flash, and notification feedback."}):Grid({Columns=2}),c(B,J.SfxSoundStorage);t(J,D,k);T(J,D,k);do local luaGrid=B:AddTab({Label="Lua",Description="Custom Lua tools."}):Grid({Columns=2});tbl17.rclcUI()(luaGrid);end;end;end
 tbl17.ij = function()
 local ij = tbl17.cache.ij
 if not ij then
@@ -55071,7 +55172,7 @@ return iv.c
 end
 end
 do
-local function fn35() tbl17 .aE(); tbl17 .hN();local I,W,N,P,a= tbl17 .iq(), tbl17 .ir(), tbl17 .is(), tbl17 .it(),{Player="rbxassetid://114567720540659",Movement="rbxassetid://114280087699339",Recorder="rbxassetid://70520152532392",Character="rbxassetid://101118444346965",Identity="rbxassetid://109514257830136"};return function(e,c)local E=c:AddTab({Label="Player",Icon=a.Player,Description="Movement, character appearance, and identity."});P((E:AddTab({Label="Movement",Icon=a.Movement,Description="Ground and air movement."}):Grid({Columns=2})));c=e.MovementRecorder;if c then tbl17 .iu()(c,(E:AddTab({Label="Movement Recorder",Icon=a.Recorder,Description="Record, replay, and manage movement routes."}):Grid({Columns=2})));end;c=E:AddTab({Label="Character",Icon=a.Character,Description="Animations and character appearance."}):Grid({Columns=2});I(c);W(c);do local okAura,errAura=pcall(function() tbl17.auraUI()(c);end);if not okAura then warn("[Kicia Rebuild] Aura UI failed to build: "..tostring(errAura));end;end;e=E:AddTab({Label="Identity Spoofing",Icon=a.Identity,Description="Presented device and player identity."}):Grid({Columns=2});N(e); tbl17 .iv()(e);end;end
+local function fn35() tbl17 .aE(); tbl17 .hN();local I,W,N,P,a= tbl17 .iq(), tbl17 .ir(), tbl17 .is(), tbl17 .it(),{Player="rbxassetid://114567720540659",Movement="rbxassetid://114280087699339",Recorder="rbxassetid://70520152532392",Character="rbxassetid://101118444346965",Identity="rbxassetid://109514257830136"};return function(e,c)local E=c:AddTab({Label="Player",Icon=a.Player,Description="Movement, character appearance, and identity."});P((E:AddTab({Label="Movement",Icon=a.Movement,Description="Ground and air movement."}):Grid({Columns=2})));c=e.MovementRecorder;if c then tbl17 .iu()(c,(E:AddTab({Label="Movement Recorder",Icon=a.Recorder,Description="Record, replay, and manage movement routes."}):Grid({Columns=2})));end;c=E:AddTab({Label="Character",Icon=a.Character,Description="Animations and character appearance."}):Grid({Columns=2});I(c);W(c);do local okAura,errAura=pcall(function() tbl17.auraUI()(c);end);if not okAura then warn("[Oahtware] Aura UI failed to build: "..tostring(errAura));end;end;e=E:AddTab({Label="Identity Spoofing",Icon=a.Identity,Description="Presented device and player identity."}):Grid({Columns=2});N(e); tbl17 .iv()(e);end;end
 tbl17.iw = function()
 local iw = tbl17.cache.iw
 if not iw then
@@ -56012,11 +56113,11 @@ e:Add(t)
 local ids=l.PlayerIdentities
 t:SetWatermarkUsername(ids:GetPresented(T))
 e:Connect(ids.IdentityChanged,function(who)if who==T then t:SetWatermarkUsername(ids:GetPresented(T));end;end)
-P(l,t);E(l,t);c(l,t);N(l,t);p(l,t);a(l,t);t:AddSettingsTab()
+P(l,t);E(l,t);c(l,t);N(l,t);p(l,t);a(l,t);local settingsTab,settings=t:AddSettingsTab();t._oahtwareSettings=settings
 return t
 end
 local t=build()
-t:SetVisible(not(l.GeneralStateData.SilentLoad==true or K.Env.SILENT==true),true)
+K.InstallMatrixChrome(t,t._oahtwareSettings)
 end;end
 tbl17.jf = function()
 local jf = tbl17.cache.jf
@@ -61947,7 +62048,7 @@ local targetHud = tbl17.TH()
 local ueS = tbl17.ueS()
 local okLYC, lyRage = pcall(tbl17.LYC)
 if not okLYC then
-warn("[Kicia Rebuild] Careful style (LY ragebot) failed to load: " .. tostring(lyRage))
+warn("[Oahtware] Careful style (LY ragebot) failed to load: " .. tostring(lyRage))
 lyRage = nil
 end
 local function carefulTargetHud(arg)
@@ -62797,7 +62898,7 @@ local v120 = v119.new()
 local tbl18 = {
 _trove = v120,
 _store = v115.new({
-SavePath = "kiciarebuild/rivals/movement_recorder",
+SavePath = "oahtware/rivals/movement_recorder",
 CurrentVersion = 1,
 Serialize = v116.encode,
 Deserialize = v116.decode,
@@ -64914,36 +65015,182 @@ tbl17.hB = function() return nil end
 tbl17.hN = function() return nil end
 tbl17.hM = function() return nil end
 tbl17.jx = function() return nil end
+-- Wire the supplied launcher and gear layout to Oahtware's complete menu/profile runtime.
+function K.InstallMatrixChrome(menu,settings)
+local UI,C=K.MatrixUI,K.MatrixUI.Colors
+local owner=menu._trove:Extend()
+local window=menu._chrome.Window
+local state=menu:GetStateData()
+local uis=game:GetService("UserInputService")
+local parent=menu._gui
+local mobile=tbl17.u().IsMobile()
+local launcher=UI.Create("Frame",{Name="OahtwareLauncher",Size=UDim2.fromOffset(236,304),Position=UDim2.fromOffset(20,20),BackgroundColor3=C.Launcher,BackgroundTransparency=0.06,BorderSizePixel=0,Visible=false},parent)
+owner:Add(launcher);UI.Corner(launcher,8)
+-- Free the desktop pointer while the launcher is visible in first-person games.
+UI.Button(launcher,"",{Name="LauncherModal",Size=UDim2.fromOffset(1,1),BackgroundTransparency=1,Modal=true})
+local logo=UI.Logo(launcher,0,23,3,3.5)
+logo.Position=UDim2.new(0.5,-logo.Size.X.Offset/2,0,23)
+local handle=UI.Create("Frame",{Name="DragHandle",BackgroundTransparency=1,Size=UDim2.new(1,0,0,52),Active=true},launcher)
+UI.Drag(handle,launcher,owner)
+if mobile then
+UI.Create("UIScale",{Scale=0.7},launcher)
+end
+UI.Text(launcher,"Select Place",{TextSize=10,Position=UDim2.fromOffset(28,59),Size=UDim2.fromOffset(100,14)})
+local place=UI.Button(launcher,"None ▾",{Name="PlaceValue",BackgroundTransparency=1,TextSize=10,TextXAlignment=Enum.TextXAlignment.Right,Position=UDim2.fromOffset(126,55),Size=UDim2.fromOffset(82,22)})
+local places=UI.Create("Frame",{Name="PlaceList",BackgroundColor3=Color3.fromHex("27313c"),BackgroundTransparency=0.06,BorderSizePixel=0,Position=UDim2.fromOffset(16,76),Size=UDim2.fromOffset(204,66),Visible=false,ZIndex=20},launcher)
+local function openMain()
+place.Text="Rivals ▾";places.Visible=false;launcher.Visible=false;menu:SetVisible(true)
+end
+for i,name in ipairs({"None","Rivals"}) do
+local row=UI.Button(places,name,{BackgroundTransparency=1,TextXAlignment=Enum.TextXAlignment.Left,Position=UDim2.fromOffset(10,6+(i-1)*26),Size=UDim2.fromOffset(184,26),ZIndex=21,TextSize=10})
+owner:Connect(row.MouseButton1Click,function()
+if name=="Rivals" then openMain() else place.Text="None ▾";places.Visible=false end
+end)
+end
+owner:Connect(place.MouseButton1Click,function()places.Visible=not places.Visible end)
+local function launcherButton(name,text,y,color)
+local b=UI.Button(launcher,text,{Name=name,BackgroundColor3=color,TextSize=11,Position=UDim2.fromOffset(22,y),Size=UDim2.fromOffset(192,32)})
+UI.Corner(b,5);return b
+end
+-- The provided demo has no screen-capture implementation. Never claim capture exclusion.
+local proof=launcherButton("ScreenProof","Screen Proof: UNAVAILABLE",84,C.Red)
+owner:Connect(proof.MouseButton1Click,function()
+tbl17.aB().get():Notify("Screen capture exclusion is not supplied by this UI. CoreGui/gethui protection does not guarantee stream-proofing.")
+end)
+local auto=launcherButton("AutoSelectPlace","Auto Select Place",126,C.Blue)
+owner:Connect(auto.MouseButton1Click,openMain)
+UI.Text(launcher,"Keybind Settings",{TextSize=10,Position=UDim2.fromOffset(24,165),Size=UDim2.fromOffset(150,14)})
+local killKey=tbl17.w().deserializeKey(state and state.KillKey) or Enum.KeyCode.F7
+local menuKeyButton=launcherButton("MenuKey","Menu Key: "..menu.Keybind.Name,187,C.Orange)
+local killKeyButton=launcherButton("KillSwitchKey","KillSwitch Key: "..killKey.Name,226,C.Orange)
+local cancelCapture
+local function bind(button,kind)
+owner:Connect(button.MouseButton1Click,function()
+if cancelCapture then cancelCapture();cancelCapture=nil end
+button.Text=kind..": ..."
+cancelCapture=menu:CaptureKey(function(key)
+cancelCapture=nil
+if typeof(key)=="EnumItem" and key.EnumType==Enum.KeyCode then
+if kind=="Menu Key" then menu.Keybind=key;if state then state.Keybind=tbl17.w().serializeKey(key) end
+else killKey=key;if state then state.KillKey=tbl17.w().serializeKey(key) end end
+menu:SaveState()
+end
+menuKeyButton.Text="Menu Key: "..menu.Keybind.Name
+killKeyButton.Text="KillSwitch Key: "..killKey.Name
+end)
+end)
+end
+bind(menuKeyButton,"Menu Key");bind(killKeyButton,"KillSwitch Key")
+owner:Add(function()if cancelCapture then cancelCapture();cancelCapture=nil end end)
+owner:Connect(uis.InputBegan,function(input,processed)
+if processed or menu:ShouldBlockKeybindCapture(input) or uis:GetFocusedTextBox() then return end
+if input.UserInputType==Enum.UserInputType.Keyboard and input.KeyCode==killKey then K.Unload() end
+end)
+local function showLauncher()
+menuKeyButton.Text="Menu Key: "..menu.Keybind.Name
+menu:SetVisible(false);launcher.Visible=true;places.Visible=false
+end
+owner:Connect(window._homeButton.MouseButton1Click,showLauncher)
+owner:Connect(menu.VisibilityChanged,function(visible)if visible then launcher.Visible=false end end)
+-- Gear panel saves/loads the same versioned, complete profile as Settings -> Profiles.
+local catcher=UI.Button(window.MenuFrame,"",{Name="ConfigCatcher",BackgroundTransparency=1,Size=UDim2.fromScale(1,1),Visible=false,ZIndex=70})
+local cfg=UI.Create("Frame",{Name="ConfigPanel",BackgroundColor3=Color3.fromHex("14171c"),BackgroundTransparency=0.06,BorderSizePixel=0,Position=UDim2.new(1,-314,0,54),Size=UDim2.fromOffset(306,174),Visible=false,ZIndex=71},window.MenuFrame)
+local function closeConfig()cfg.Visible=false;catcher.Visible=false end
+owner:Connect(catcher.MouseButton1Click,closeConfig)
+UI.Text(cfg,"Config",{Position=UDim2.fromOffset(12,8),Size=UDim2.fromOffset(70,14),TextSize=10,ZIndex=72})
+local status=UI.Text(cfg,"",{Position=UDim2.fromOffset(78,8),Size=UDim2.fromOffset(216,14),TextSize=9,TextXAlignment=Enum.TextXAlignment.Right,TextTruncate=Enum.TextTruncate.AtEnd,ZIndex=72})
+local selected
+local selector=UI.Button(cfg,"Select Config ▾",{BackgroundColor3=Color3.fromHex("21262d"),Position=UDim2.fromOffset(12,30),Size=UDim2.fromOffset(282,26),TextSize=10,ZIndex=72})
+local nameBox=UI.Create("TextBox",{Name="ConfigName",Text="",PlaceholderText="Config name",Font=Enum.Font.GothamBold,TextSize=10,TextColor3=C.White,ClearTextOnFocus=false,BackgroundColor3=Color3.fromHex("323943"),BorderSizePixel=0,Position=UDim2.fromOffset(12,63),Size=UDim2.fromOffset(282,26),ZIndex=72},cfg)
+local configList=UI.Create("ScrollingFrame",{Name="ConfigList",Position=UDim2.fromOffset(12,56),Size=UDim2.fromOffset(282,156),CanvasSize=UDim2.new(),AutomaticCanvasSize=Enum.AutomaticSize.Y,ScrollBarThickness=4,BackgroundColor3=Color3.fromHex("21262d"),BorderSizePixel=0,Visible=false,ZIndex=75},cfg)
+UI.Create("UIListLayout",{SortOrder=Enum.SortOrder.LayoutOrder},configList)
+local listTrove=owner:Extend()
+local function refresh()
+listTrove:Clean()
+local persistence=menu:GetPersistence()
+local names=persistence and persistence:AllConfigs() or {}
+if selected and not table.find(names,selected) then selected=nil end
+selected=selected or names[1]
+selector.Text=selected or "Create a config ▾"
+for i,name in ipairs(names) do
+local row=UI.Button(configList,tostring(name),{BackgroundTransparency=1,TextSize=10,Size=UDim2.new(1,-6,0,24),LayoutOrder=i,ZIndex=76})
+listTrove:Add(row)
+listTrove:Connect(row.MouseButton1Click,function()selected=name;selector.Text=name;configList.Visible=false end)
+end
+end
+local function action(text,x,width,fn)
+local b=UI.Button(cfg,text,{Position=UDim2.fromOffset(x,100),Size=UDim2.fromOffset(width,26),TextSize=10,ZIndex=72})
+owner:Connect(b.MouseButton1Click,fn);return b
+end
+action("Load",12,46,function()
+configList.Visible=false
+local ok,message=UI.ProfileAction(menu,"load",selected)
+status.Text=message;status.TextColor3=ok and C.Green or C.Red
+end)
+action("Save As",64,58,function()
+configList.Visible=false
+local entered=nameBox.Text:match("^%s*(.-)%s*$")
+local name
+if entered=="" then name=selected else name=UI.CleanProfileName(entered) end
+local ok,message=UI.ProfileAction(menu,"save",name)
+status.Text=message;status.TextColor3=ok and C.Green or C.Red
+if ok then selected=name;nameBox.Text="";refresh() end
+end)
+action("Open Folder Config",128,166,function()
+local path=menu.Directory.."/configs"
+local open=K.fn("openfolder") or K.fn("open_folder")
+if open then local ok=pcall(open,path);if ok then status.Text="Opened configs";return end end
+local clipboard=K.fn("setclipboard") or K.fn("toclipboard")
+if clipboard then pcall(clipboard,path);status.Text="Config path copied" else status.Text=path end
+end)
+local advanced=UI.Button(cfg,"All profile / import / export / auto-load settings →",{Position=UDim2.fromOffset(12,136),Size=UDim2.fromOffset(282,25),TextSize=9,BackgroundTransparency=1,ZIndex=72})
+owner:Connect(advanced.MouseButton1Click,function()
+closeConfig()
+if settings and settings.ConfigProfiles then settings.ConfigProfiles.Page:Open() end
+end)
+owner:Connect(selector.MouseButton1Click,function()refresh();configList.Visible=not configList.Visible end)
+owner:Connect(window._gearButton.MouseButton1Click,function()
+if cfg.Visible then closeConfig() else menu:CloseOverlays(nil,true);refresh();cfg.Visible=true;catcher.Visible=true end
+end)
+owner:Connect(menu.VisibilityChanged,function(visible)if not visible then closeConfig() end end)
+owner:Add(function()closeConfig()end)
+-- Use the menu's native mobile button manager; do not duplicate feature binds.
+local silent=(state and state.SilentLoad==true) or K.Env.SILENT==true
+launcher.Visible=false
+if silent then menu:SetVisible(false,true) else openMain() end
+return {Launcher=launcher,ConfigPanel=cfg,OpenMain=openMain,ShowLauncher=showLauncher}
+end
+
 warn(string.format("[Load] modules defined: %.2fs", os.clock() - K.Env.__SNL_T0))
 local GlobalTrove = tbl17.n()
-tbl17.w().ensureStorageDirectories("kiciarebuild/rivals")
+tbl17.w().ensureStorageDirectories("oahtware/rivals")
 tbl17.w().ensureStorageDirectories(K.AccountDir)
 do
 local isfile_, isfolder_, listfiles_, readfile_, writefile_ =
 K.fn("isfile"), K.fn("isfolder"), K.fn("listfiles"), K.fn("readfile"), K.fn("writefile")
-local marker = "kiciarebuild/rivals/.account_migrated"
+local marker = "oahtware/rivals/.account_migrated"
 if isfile_ and isfolder_ and listfiles_ and readfile_ and writefile_ and not isfile_(marker) then
 pcall(function()
-local legacy = "kiciarebuild/rivals/configs"
+local legacy = "oahtware/rivals/configs"
 if isfolder_(legacy) then
 for _, path in ipairs(listfiles_(legacy)) do
 local name = tostring(path):match("[^/\\]+$")
 if name and name:lower():sub(-5) == ".json" then
-pcall(function() writefile_(K.AccountDir .. "/configs/" .. name, readfile_(path)) end)
+pcall(function() local target=K.AccountDir .. "/configs/" .. name;if not isfile_(target) then writefile_(target, readfile_(path)) end end)
 end
 end
 end
-if isfile_("kiciarebuild/rivals/general.json") then
-writefile_(K.AccountDir .. "/general.json", readfile_("kiciarebuild/rivals/general.json"))
+if isfile_("oahtware/rivals/general.json") and not isfile_(K.AccountDir .. "/general.json") then
+writefile_(K.AccountDir .. "/general.json", readfile_("oahtware/rivals/general.json"))
 end
 writefile_(marker, K.AccountId)
 end)
 end
 end
-tbl17.w().ensureStorageDirectories("kiciarebuild/fonts")
-tbl17.w().ensureStorageDirectories("kiciarebuild/cache")
+tbl17.w().ensureStorageDirectories("oahtware/fonts")
+tbl17.w().ensureStorageDirectories("oahtware/cache")
 for _, sub in ipairs({ "cosmetics/states", "crosshair_textures", "esp_images", "movement_recorder" }) do
-tbl17.w().ensureStorageDirectories("kiciarebuild/rivals/" .. sub)
+tbl17.w().ensureStorageDirectories("oahtware/rivals/" .. sub)
 end
 K.LithiumLogo = "rbxassetid://0"
 local function setupLYSkins()
@@ -66117,7 +66364,7 @@ end
 do
 local ok, result = pcall(setupLYSkins)
 if not ok then
-warn("[Kicia Rebuild] LY skins failed to set up: " .. tostring(result))
+warn("[Oahtware] LY skins failed to set up: " .. tostring(result))
 else
 K.Skins = result
 local t0 = tick()
@@ -66154,7 +66401,7 @@ end
 end
 tbl17.b().use({ Report = function(_, e)
 local detail = type(e) == "table" and (e.Detail or e.Operation) or e
-warn("[Kicia Rebuild] " .. tostring(detail))
+warn("[Oahtware] " .. tostring(detail))
 end })
 local boot = (function()
 local store = tbl17.bG()
@@ -66179,7 +66426,7 @@ if res.Ok or attempt == 4 or string.find(detail, "newer than current version", 1
 if okLoad then
 r = reporter:ReportResult(res)
 else
-warn("[Kicia Rebuild] auto-load failed: " .. detail)
+warn("[Oahtware] auto-load failed: " .. detail)
 r = res
 end
 break
@@ -66204,20 +66451,7 @@ for k, v in next, theme do
 if Theme.Tokens[k] ~= nil and typeof(v) == "Color3" then Theme.refresh(k, v) end
 end
 end
-local GOTH_FORCE_THEME = true
-if GOTH_FORCE_THEME then
-local goth = {
-Accent = Color3.fromRGB(190, 28, 72), Outline = Color3.fromRGB(58, 16, 40),
-ElementBackground = Color3.fromRGB(15, 7, 18), TabButtonSelected = Color3.fromRGB(66, 16, 44),
-Unselected = Color3.fromRGB(104, 76, 94), TextColor = Color3.fromRGB(222, 200, 216),
-ToggleCircleUnselected = Color3.fromRGB(88, 48, 72), ToggleBackgroundUnselected = Color3.fromRGB(22, 10, 20),
-TabHighlight = Color3.fromRGB(66, 16, 44), TabShadow = Color3.fromRGB(48, 10, 40),
-Background = Color3.fromRGB(8, 4, 11),
-}
-for k, v in next, goth do
-if Theme.Tokens[k] ~= nil then pcall(Theme.refresh, k, v) end
-end
-end
+-- New renderer defaults are blue; saved theme settings remain authoritative.
 local registry = GlobalTrove:Add(tbl17.bK().new())
 local identities = GlobalTrove:Add(tbl17.bL().new(registry))
 local tags = GlobalTrove:Add(tbl17.bM().new(registry))
@@ -66240,7 +66474,7 @@ if K.destroyed then return end
 K.destroyed = true
 for _, f in ipairs(K.cleanups) do pcall(f) end
 pcall(function() GlobalTrove:Destroy() end)
-if K.Env.KiciaRebuild == K then K.Env.KiciaRebuild = nil end
+if K.Env.Oahtware == K then K.Env.Oahtware = nil end
 end
 tbl17.j1()(boot)
 warn(string.format("[Load] startup finished: %.2fs (menu may still be filling in)", os.clock() - K.Env.__SNL_T0))
