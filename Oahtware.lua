@@ -886,7 +886,8 @@ local connection = signal:Connect(callback)
 table.insert(self._connections, connection)
 end
 connect(self._uis.InputBegan, function(input, processed)
-if not processed and input.KeyCode == Enum.KeyCode.ButtonR2 then self._gamepad = true end
+-- Native gamepad shooting may be marked processed by Roblox controls.
+if input.KeyCode == Enum.KeyCode.ButtonR2 and self._uis:GetFocusedTextBox() == nil then self._gamepad = true end
 end)
 connect(self._uis.InputEnded, function(input)
 self._touches[input] = nil
@@ -909,10 +910,20 @@ local main = playerGui and playerGui:FindFirstChild("MainGui")
 local inputs = main and main:FindFirstChild("MobileInputs")
 local buttons = inputs and inputs:FindFirstChild("Buttons")
 local button = buttons and buttons:FindFirstChild("mobile_shoot")
+if not button and playerGui then
+local cached=self._button
+if cached and cached.Name=="mobile_shoot" and cached:IsDescendantOf(playerGui) then
+button=cached
+elseif os.clock()>=(self._nextFallbackBind or 0) then
+self._nextFallbackBind=os.clock()+1
+button=playerGui:FindFirstChild("mobile_shoot",true)
+end
+end
 if button == self._button then return end
 for _, connection in ipairs(self._buttonConnections) do connection:Disconnect() end
 table.clear(self._buttonConnections)
-self:_ClearInput()
+-- Replacing a touch button must not release an independently held gamepad trigger.
+table.clear(self._touches)
 self._button = button
 if button and button:IsA("GuiObject") then
 table.insert(self._buttonConnections, button.InputBegan:Connect(function(input)
@@ -989,10 +1000,12 @@ function QoL:Update()
 if self._destroyed then return end
 local now = os.clock()
 local aimbot = self._config.Data.Aimbot
-if aimbot and aimbot.Enabled and aimbot.ShootHold then
+-- Keep physical input tracking alive across mode changes and enable/disable.
+-- In particular, do not erase a held R2 every frame outside Shoot Hold.
 if now >= self._nextBind then self._nextBind = now + 0.25; self:_BindButton() end
-else
-self:_ClearInput()
+if aimbot and aimbot.Keybind and aimbot.Keybind.Kind == "Shoot Hold" then
+local held=aimbot.Enabled==true and self:IsHeld() or false
+if aimbot.Keybind.State~=held then self._config:Set({"Aimbot","Keybind","State"},held) end
 end
 self:_UpdateReload(now)
 end
@@ -1006,6 +1019,197 @@ for _, connection in ipairs(self._buttonConnections) do connection:Disconnect() 
 if K.ShootInput == self then K.ShootInput = nil end
 end
 K.CombatQoL = QoL
+end
+
+-- Airslide is change-driven: no heartbeat work or repeated flag writes.
+do
+local FLAG = "ExtraFloorRaycastDistanceHipHeightPercent"
+local ENABLED_VALUE = "99999999999"
+local FALLBACK_RESET = "0"
+local PATH = {"Movement", "Airslide", "Enabled"}
+local Airslide = {}
+Airslide.__index = Airslide
+function Airslide.new(config)
+local self = setmetatable({
+_config = config, _connections = {}, _active = false, _destroyed = false,
+_setFlag = K.fn("setfflag") or K.fn("set_fflag"),
+_getFlag = K.fn("getfflag") or K.fn("get_fflag"),
+}, Airslide)
+self._connections[1] = config:GetPropertyChangedSignal(PATH):Connect(function() self:_Sync() end)
+self._connections[2] = config.Reloaded:Connect(function() self:_Sync() end)
+self:_Sync()
+return self
+end
+function Airslide:_Report(message)
+warn("[Oahtware] Airslide: " .. message)
+end
+function Airslide:_Restore()
+if not self._active then return true end
+local ok, result = pcall(self._setFlag, FLAG, self._original or FALLBACK_RESET)
+if not ok or result == false then
+self:_Report("could not reset the flag: " .. tostring(result) .. ". Rejoin to reset client flags.")
+return false
+end
+self._active = false
+self._original = nil
+return true
+end
+function Airslide:_Sync()
+if self._destroyed then return end
+local movement = self._config.Data.Movement
+local settings = movement and movement.Airslide
+local enabled = settings and settings.Enabled == true or false
+if not enabled then self:_Restore(); return end
+if self._active then return end
+if type(self._setFlag) ~= "function" then
+self:_Report("this executor does not provide setfflag.")
+self._config:Set(PATH, false)
+return
+end
+local original
+if type(self._getFlag) == "function" then
+local ok, value = pcall(self._getFlag, FLAG)
+if ok and (type(value) == "string" or type(value) == "number") then
+original = tostring(value)
+end
+end
+local ok, result = pcall(self._setFlag, FLAG, ENABLED_VALUE)
+if not ok or result == false then
+self:_Report("the client rejected the flag: " .. tostring(result))
+self._config:Set(PATH, false)
+return
+end
+self._original = original
+self._active = true
+if original == nil and not self._warnedFallback then
+self._warnedFallback = true
+self:_Report("the previous flag value could not be read; Off/unload will reset it to 0. Rejoin for the client's original defaults.")
+end
+end
+function Airslide:Destroy()
+if self._destroyed then return end
+self._destroyed = true
+for _, connection in ipairs(self._connections) do connection:Disconnect() end
+table.clear(self._connections)
+self:_Restore()
+end
+K.Airslide = Airslide
+end
+
+-- Tag-indexed world ESP; no recurring workspace scans or per-frame allocations.
+do
+local ESP={};ESP.__index=ESP
+function ESP.new(context,config)
+return setmetatable({_context=context,_config=config,_entries={},_connections={},_enabled=false,_nextUpdate=0,_destroyed=false,
+_collection=game:GetService("CollectionService"),_workspace=game:GetService("Workspace")},ESP)
+end
+function ESP:_Drop(root)
+local entry=self._entries[root]
+if not entry then return end
+self._entries[root]=nil
+for _,connection in ipairs(entry.Connections) do connection:Disconnect() end
+if entry.LabelGui then entry.LabelGui:Destroy() end
+if entry.Highlight then entry.Highlight:Destroy() end
+end
+function ESP:_Attach(entry,part)
+if entry.Part==part then return end
+entry.Part=part
+if not entry.Highlight then
+local highlight=Instance.new("Highlight")
+highlight.Name="TripmineHighlight";highlight.DepthMode=Enum.HighlightDepthMode.AlwaysOnTop
+highlight.FillTransparency=1;highlight.OutlineTransparency=0;highlight.Enabled=false
+highlight.Parent=self._folder;entry.Highlight=highlight
+local gui=Instance.new("BillboardGui")
+gui.Name="TripmineLabel";gui.AlwaysOnTop=true;gui.Size=UDim2.fromOffset(150,24)
+gui.StudsOffset=Vector3.new(0,2,0);gui.Enabled=false;gui.Parent=self._folder;entry.LabelGui=gui
+local text=Instance.new("TextLabel")
+text.Name="Label";text.BackgroundTransparency=1;text.Size=UDim2.fromScale(1,1)
+text.Text="Subspace Tripmine";text.Font=Enum.Font.SourceSansBold;text.TextSize=13
+text.TextStrokeTransparency=0.2;text.Parent=gui;entry.Text=text
+end
+-- Prefer the visible mine model over its usually transparent touch hitbox.
+entry.Highlight.Adornee=entry.Root:IsA("Model") and entry.Root or part;entry.LabelGui.Adornee=part
+self._nextUpdate=0
+end
+function ESP:_Track(root)
+if self._destroyed or not self._enabled or self._entries[root] then return end
+local entry={Root=root,Connections={}}
+self._entries[root]=entry
+local function findPart()
+if root:IsA("BasePart") then return root end
+local hitbox=root:FindFirstChild("Hitbox",true)
+if hitbox and hitbox:IsA("BasePart") then return hitbox end
+end
+local part=findPart()
+if part then self:_Attach(entry,part) end
+entry.Connections[#entry.Connections+1]=root.DescendantAdded:Connect(function(child)
+if child.Name=="Hitbox" and child:IsA("BasePart") then self:_Attach(entry,child) end
+end)
+entry.Connections[#entry.Connections+1]=root.DescendantRemoving:Connect(function(child)
+if entry.Part==child then
+entry.Part=nil
+if entry.Highlight then entry.Highlight.Enabled=false;entry.Highlight.Adornee=nil end
+if entry.LabelGui then entry.LabelGui.Enabled=false;entry.LabelGui.Adornee=nil end
+end
+end)
+entry.Connections[#entry.Connections+1]=root.Destroying:Connect(function()self:_Drop(root)end)
+end
+function ESP:_Start()
+self._enabled=true
+local folder=Instance.new("Folder");folder.Name="Oahtware_TripmineESP";folder.Parent=self._workspace;self._folder=folder
+self._connections[1]=self._collection:GetInstanceAddedSignal("SubspaceTripmine"):Connect(function(root)self:_Track(root)end)
+self._connections[2]=self._collection:GetInstanceRemovedSignal("SubspaceTripmine"):Connect(function(root)self:_Drop(root)end)
+for _,root in ipairs(self._collection:GetTagged("SubspaceTripmine")) do self:_Track(root) end
+end
+function ESP:_Stop()
+self._enabled=false
+for _,connection in ipairs(self._connections) do connection:Disconnect() end
+table.clear(self._connections)
+local roots={};for root in pairs(self._entries) do roots[#roots+1]=root end
+for _,root in ipairs(roots) do self:_Drop(root) end
+if self._folder then self._folder:Destroy();self._folder=nil end
+end
+function ESP:Update()
+if self._destroyed then return end
+local config=self._config.Data.SubspaceTripmines
+local settings=config and config.ESP
+local enabled=settings and settings.Enabled==true or false
+if not enabled then if self._enabled then self:_Stop() end;return end
+if not self._enabled then self:_Start() end
+local now=os.clock()
+if now<self._nextUpdate then return end
+self._nextUpdate=now+0.1
+local inner=self._context.Inner
+local environment=inner and inner.FighterState.EnvironmentId
+local camera=self._workspace.CurrentCamera
+local maxDistance=math.clamp(tonumber(settings.MaxDistance) or 1500,50,10000)
+local color=settings.Color or Color3.fromRGB(255,100,100)
+for root,entry in pairs(self._entries) do
+local part=entry.Part
+if part and entry.Highlight then
+local mineEnvironment=root:GetAttribute("EnvironmentID")
+local visible=part:IsDescendantOf(self._workspace) and (environment==nil or mineEnvironment==nil or environment==mineEnvironment)
+if visible and camera then visible=(camera.CFrame.Position-part.Position).Magnitude<=maxDistance end
+entry.Highlight.Enabled=visible
+entry.LabelGui.Enabled=visible and settings.ShowLabel~=false
+if entry.Color~=color then entry.Color=color;entry.Highlight.OutlineColor=color;entry.Text.TextColor3=color end
+if entry.MaxDistance~=maxDistance then entry.MaxDistance=maxDistance;entry.LabelGui.MaxDistance=maxDistance end
+end
+end
+end
+function ESP:Destroy()
+if self._destroyed then return end
+self._destroyed=true;self:_Stop()
+end
+K.TripmineESP=ESP
+function K.BuildTripmineEspUI(grid)
+local section=grid:AddSection({Title="Subspace Tripmines",Side="left"})
+local toggle=section:AddToggle({Label="Tripmine ESP",Tooltip="Outline and label tagged Subspace Tripmines through walls.",Config={"SubspaceTripmines","ESP","Enabled"}})
+section:AddColor({Row=toggle.Row,Config={"SubspaceTripmines","ESP","Color"}})
+local options=section:AddGroup({Source=toggle})
+options:AddToggle({Label="Show Tripmine Label",Config={"SubspaceTripmines","ESP","ShowLabel"}})
+options:AddSlider({Label="Tripmine Max Distance",Min=50,Max=10000,Step=50,Config={"SubspaceTripmines","ESP","MaxDistance"}})
+end
 end
 
 -- Change-driven map presets. A single budgeted worker replaces per-instance tasks/scans.
@@ -12616,7 +12820,7 @@ end
 arg:Tween(rt.Instance, { BackgroundColor3 = v118.get(str7) })
 end
 local function fn38(arg)
-return arg.Visible and arg.Mode ~= "Always"
+return arg.Visible and arg.Mode ~= "Always" and arg.Mode ~= "Shoot Hold"
 end
 local function fn39(arg, arg2)
 local rt = arg.Rt
@@ -17919,7 +18123,7 @@ Labels = { WithinFov = "Within FOV" },
 },
 TargetHitboxes = { Kind = "Stateful", Classes = fn36() },
 RandomHitboxPercentages = { Options = { Head = v86[160] }, Labels = { Head = "Head %" } },
-Extension = { TargetMonsters = false, ShootHold = false },
+Extension = { TargetMonsters = false },
 }
 return {
 BuildSpec = tbl18,
@@ -18322,7 +18526,7 @@ return bc.c
 end
 end
 do
-local function fn35() tbl17 .o();local I= tbl17 .i().atomic;return{AutoPickupDrops={Enabled=false,Types=I({})},AutoRespawn={Enabled=false},AntiKatana={Enabled=true},SubspaceTripmines={AutoTrigger=false,TeamTrigger=false},AutoQueue={Enabled=false,Queue="1v1"},AutoVote={Enabled=false,Maps=I({})},AutoBan={Enabled=false,FirstWeapons=I({}),SecondWeapons=I({})},AutoLoadout={Enabled=false,PerMap=false,MultipleLoadouts=false,Loadouts=I({})},HackerDetector={Enabled=false,Notify=false,Color=Color3.fromRGB(250,170,70)},ModDetector={Enabled=false,Moderators=I({}),ModFriends=I({}),Color=Color3.fromRGB(250,170,70)}};end
+local function fn35() tbl17 .o();local I= tbl17 .i().atomic;return{AutoPickupDrops={Enabled=false,Types=I({})},AutoRespawn={Enabled=false},AntiKatana={Enabled=true},SubspaceTripmines={AutoTrigger=false,TeamTrigger=false,ESP={Enabled=false,Color=Color3.fromRGB(255,100,100),ShowLabel=true,MaxDistance=1500}},AutoQueue={Enabled=false,Queue="1v1"},AutoVote={Enabled=false,Maps=I({})},AutoBan={Enabled=false,FirstWeapons=I({}),SecondWeapons=I({})},AutoLoadout={Enabled=false,PerMap=false,MultipleLoadouts=false,Loadouts=I({})},HackerDetector={Enabled=false,Notify=false,Color=Color3.fromRGB(250,170,70)},ModDetector={Enabled=false,Moderators=I({}),ModFriends=I({}),Color=Color3.fromRGB(250,170,70)}};end
 tbl17.bd = function()
 local bd = tbl17.cache.bd
 if not bd then
@@ -18380,7 +18584,7 @@ return bh.c
 end
 end
 do
-local function fn35() tbl17 .a3();return{Movement={WalkSpeed={Enabled=false,Speed=2,Keybind={State=false,Kind="Always",Bind=nil,ShowInList=true,Invisible=false}},JumpPower={Enabled=false,Speed=2,Keybind={State=false,Kind="Always",Bind=nil,ShowInList=false,Invisible=false}},Flight={Enabled=false,Speed=100,Keybind={State=false,Kind="Always",Bind=nil,ShowInList=true,Invisible=false}},Sliding={Enabled=false,Speed=10,Keybind={State=false,Kind="Always",Bind=nil,ShowInList=true,Invisible=false}},HyperSlide={Enabled=false,Keybind={State=false,Kind="Always",Bind=nil,ShowInList=true,Invisible=false}},Noclip={Enabled=false,Keybind={State=false,Kind="Always",Bind=nil,ShowInList=true,Invisible=false}},Underground={Enabled=false,Speed=5,Mode="Desync",Keybind={State=false,Kind="Always",Bind=nil,ShowInList=true,Invisible=false}},AutoStrafe={Enabled=false,Speed=50,Keybind={State=false,Kind="Always",Bind=nil,ShowInList=true,Invisible=false}},LongJump={Enabled=false,Keybind={State=false,Kind="Tap",Bind=nil,ShowInList=true,Invisible=false},Mode="Under Feet",Force=60,UpwardVelocity=20,Behind=8},MovementRecorder={Enabled=false,HideUI=false,HideNotifications=false,OpenDistance=3,RenderDistance=50,LookAlignSpeed=180,AlignSnapDistance=0.2,LookSmoothing=35,Record={Keybind={State=false,Kind="Toggle",Bind=nil,ShowInList=true,Invisible=false}},Replay={Keybind={State=false,Kind="Toggle",Bind=nil,ShowInList=true,Invisible=false}}}},Removables={NoFlashbang=false,NoBurnEffect=false,NoAdsVignette=false,NoScopeOverlay=false,NoScopeReticle=false,NoGunTracers=false,NoMuzzleFlash=false,NoHitmarker=false},ThirdPerson={Enabled=false,Keybind={State=false,Kind="Always",Bind=nil,ShowInList=true,Invisible=false},ShowReplica=false,RayCheck=false,X=3,Y=2,Z=6},CameraFov={Enabled=false,Value=70},StretchedResolution={Enabled=false,X=13,Y=10},CustomCrosshair={Enabled=false,Style="Lines",Image={Name="",Size=32,Transparency=0},Length=12,Thickness=2,Gap=6,Outline={Enabled=false,Color=Color3.fromRGB(0,0,0),Thickness=1},Animation={Enabled=false,Kind="Shimmer",Speed=1,Shimmer={Color=Color3.fromRGB(40,40,40)},Perimeter={Color=ColorSequence.new(Color3.fromRGB(255,0,0),Color3.fromRGB(0,0,255))},PingPong={BackgroundColor=Color3.fromRGB(0,0,0),MainColor=Color3.fromRGB(255,255,255),Rotation=0}},Rotation={Enabled=false,Angle=0,Speed=90},Spread={Enabled=false,Range={Min=4,Max=16},Speed=3},Top={Enabled=true,Color=ColorSequence.new(Color3.fromRGB(255,255,255))},Bottom={Enabled=true,Color=ColorSequence.new(Color3.fromRGB(255,255,255))},Left={Enabled=true,Color=ColorSequence.new(Color3.fromRGB(255,255,255))},Right={Enabled=true,Color=ColorSequence.new(Color3.fromRGB(255,255,255))},Text={Enabled=false,Content="",Font="Inconsolata",Size=14,Offset=24,Color=ColorSequence.new(Color3.fromRGB(255,255,255)),Outline={Enabled=false,Color=Color3.fromRGB(0,0,0),Thickness=1},Animation={Enabled=false,Kind="Shimmer",Speed=1,Shimmer={Color=Color3.fromRGB(40,40,40)},Perimeter={Color=ColorSequence.new(Color3.fromRGB(255,0,0),Color3.fromRGB(0,0,255))},PingPong={BackgroundColor=Color3.fromRGB(0,0,0),MainColor=Color3.fromRGB(255,255,255),Rotation=0}}},FollowTarget={Enabled=false,Mode="Crosshair",Speed=20,Damper=1,SnapDistance=5}},AnimationPlayer={Enabled=false,Animation="Cat Girl Bounce",CustomId="",Speed=1,Start=0,End=100},DeviceSpoof={Enabled=false,SpoofType="VR"},PlayerSpoofer={LocalPlayer={Name={Enabled=false,Value="Nosniy"},DisplayName={Enabled=false,Value="Nosniy"},Avatar={Enabled=false,Value="20349956"},Ping={Enabled=false,Value="Low"},Keys={Enabled=false,Value=999},EventCurrency={Enabled=false,Value=9999},Winstreak={Enabled=false,Value=999},Level={Enabled=false,Value=999},CasualWins={Enabled=false,Value=99999},RankedWins={Enabled=false,Value=9999},CasualWinPercent={Enabled=false,Value=100},RankedWinPercent={Enabled=false,Value=100},RankedElo={Enabled=false,Value=3600},LeaderboardRank={Enabled=false,Value=1},FavoriteMap={Enabled=false,Value="Arena"},NametagStatus={Enabled=false,Value="Prime"},Influencer={Enabled=false,Value=true},RobloxEmployee={Enabled=false,Value=true},NosniyTeam={Enabled=false}},OtherPlayers={Name={Enabled=false,Value=""},DisplayName={Enabled=false,Value=""},Avatar={Enabled=false,Value=""},Winstreak={Enabled=false,Value=0},Level={Enabled=false,Value=0},CasualWins={Enabled=false,Value=0},RankedWins={Enabled=false,Value=0},CasualWinPercent={Enabled=false,Value=0},RankedWinPercent={Enabled=false,Value=0},RankedElo={Enabled=false,Value=0},LeaderboardRank={Enabled=false,Value=200},FavoriteMap={Enabled=false,Value=""},NametagStatus={Enabled=false,Value="Prime"},Influencer={Enabled=false},RobloxEmployee={Enabled=false},NosniyTeam={Enabled=false}}}};end
+local function fn35() tbl17 .a3();return{Movement={Airslide={Enabled=false},WalkSpeed={Enabled=false,Speed=2,Keybind={State=false,Kind="Always",Bind=nil,ShowInList=true,Invisible=false}},JumpPower={Enabled=false,Speed=2,Keybind={State=false,Kind="Always",Bind=nil,ShowInList=false,Invisible=false}},Flight={Enabled=false,Speed=100,Keybind={State=false,Kind="Always",Bind=nil,ShowInList=true,Invisible=false}},Sliding={Enabled=false,Speed=10,Keybind={State=false,Kind="Always",Bind=nil,ShowInList=true,Invisible=false}},HyperSlide={Enabled=false,Keybind={State=false,Kind="Always",Bind=nil,ShowInList=true,Invisible=false}},Noclip={Enabled=false,Keybind={State=false,Kind="Always",Bind=nil,ShowInList=true,Invisible=false}},Underground={Enabled=false,Speed=5,Mode="Desync",Keybind={State=false,Kind="Always",Bind=nil,ShowInList=true,Invisible=false}},AutoStrafe={Enabled=false,Speed=50,Keybind={State=false,Kind="Always",Bind=nil,ShowInList=true,Invisible=false}},LongJump={Enabled=false,Keybind={State=false,Kind="Tap",Bind=nil,ShowInList=true,Invisible=false},Mode="Under Feet",Force=60,UpwardVelocity=20,Behind=8},MovementRecorder={Enabled=false,HideUI=false,HideNotifications=false,OpenDistance=3,RenderDistance=50,LookAlignSpeed=180,AlignSnapDistance=0.2,LookSmoothing=35,Record={Keybind={State=false,Kind="Toggle",Bind=nil,ShowInList=true,Invisible=false}},Replay={Keybind={State=false,Kind="Toggle",Bind=nil,ShowInList=true,Invisible=false}}}},Removables={NoFlashbang=false,NoBurnEffect=false,NoAdsVignette=false,NoScopeOverlay=false,NoScopeReticle=false,NoGunTracers=false,NoMuzzleFlash=false,NoHitmarker=false},ThirdPerson={Enabled=false,Keybind={State=false,Kind="Always",Bind=nil,ShowInList=true,Invisible=false},ShowReplica=false,RayCheck=false,X=3,Y=2,Z=6},CameraFov={Enabled=false,Value=70},StretchedResolution={Enabled=false,X=13,Y=10},CustomCrosshair={Enabled=false,Style="Lines",Image={Name="",Size=32,Transparency=0},Length=12,Thickness=2,Gap=6,Outline={Enabled=false,Color=Color3.fromRGB(0,0,0),Thickness=1},Animation={Enabled=false,Kind="Shimmer",Speed=1,Shimmer={Color=Color3.fromRGB(40,40,40)},Perimeter={Color=ColorSequence.new(Color3.fromRGB(255,0,0),Color3.fromRGB(0,0,255))},PingPong={BackgroundColor=Color3.fromRGB(0,0,0),MainColor=Color3.fromRGB(255,255,255),Rotation=0}},Rotation={Enabled=false,Angle=0,Speed=90},Spread={Enabled=false,Range={Min=4,Max=16},Speed=3},Top={Enabled=true,Color=ColorSequence.new(Color3.fromRGB(255,255,255))},Bottom={Enabled=true,Color=ColorSequence.new(Color3.fromRGB(255,255,255))},Left={Enabled=true,Color=ColorSequence.new(Color3.fromRGB(255,255,255))},Right={Enabled=true,Color=ColorSequence.new(Color3.fromRGB(255,255,255))},Text={Enabled=false,Content="",Font="Inconsolata",Size=14,Offset=24,Color=ColorSequence.new(Color3.fromRGB(255,255,255)),Outline={Enabled=false,Color=Color3.fromRGB(0,0,0),Thickness=1},Animation={Enabled=false,Kind="Shimmer",Speed=1,Shimmer={Color=Color3.fromRGB(40,40,40)},Perimeter={Color=ColorSequence.new(Color3.fromRGB(255,0,0),Color3.fromRGB(0,0,255))},PingPong={BackgroundColor=Color3.fromRGB(0,0,0),MainColor=Color3.fromRGB(255,255,255),Rotation=0}}},FollowTarget={Enabled=false,Mode="Crosshair",Speed=20,Damper=1,SnapDistance=5}},AnimationPlayer={Enabled=false,Animation="Cat Girl Bounce",CustomId="",Speed=1,Start=0,End=100},DeviceSpoof={Enabled=false,SpoofType="VR"},PlayerSpoofer={LocalPlayer={Name={Enabled=false,Value="Nosniy"},DisplayName={Enabled=false,Value="Nosniy"},Avatar={Enabled=false,Value="20349956"},Ping={Enabled=false,Value="Low"},Keys={Enabled=false,Value=999},EventCurrency={Enabled=false,Value=9999},Winstreak={Enabled=false,Value=999},Level={Enabled=false,Value=999},CasualWins={Enabled=false,Value=99999},RankedWins={Enabled=false,Value=9999},CasualWinPercent={Enabled=false,Value=100},RankedWinPercent={Enabled=false,Value=100},RankedElo={Enabled=false,Value=3600},LeaderboardRank={Enabled=false,Value=1},FavoriteMap={Enabled=false,Value="Arena"},NametagStatus={Enabled=false,Value="Prime"},Influencer={Enabled=false,Value=true},RobloxEmployee={Enabled=false,Value=true},NosniyTeam={Enabled=false}},OtherPlayers={Name={Enabled=false,Value=""},DisplayName={Enabled=false,Value=""},Avatar={Enabled=false,Value=""},Winstreak={Enabled=false,Value=0},Level={Enabled=false,Value=0},CasualWins={Enabled=false,Value=0},RankedWins={Enabled=false,Value=0},CasualWinPercent={Enabled=false,Value=0},RankedWinPercent={Enabled=false,Value=0},RankedElo={Enabled=false,Value=0},LeaderboardRank={Enabled=false,Value=200},FavoriteMap={Enabled=false,Value=""},NametagStatus={Enabled=false,Value="Prime"},Influencer={Enabled=false},RobloxEmployee={Enabled=false},NosniyTeam={Enabled=false}}}};end
 tbl17.bi = function()
 local bi = tbl17.cache.bi
 if not bi then
@@ -28504,7 +28708,7 @@ local v116 = tbl17.j()
 local v117 = tbl17.a()
 local v118 = tbl17.k()
 local v119 = tbl17.a6()
-local tbl18 = { Always = v86[34], Hold = true, Release = true, Tap = true, Toggle = true }
+local tbl18 = { Always = v86[34], Hold = true, Release = true, Tap = true, Toggle = true, ["Shoot Hold"] = true }
 local function fn36(arg)
 return type(arg) == "string" and tbl18[arg] == true
 end
@@ -28599,7 +28803,7 @@ return
 end
 if arg5 == "Always" then
 arg.Set(v123, true)
-elseif kind == "Always" then
+elseif kind == "Always" or kind == "Shoot Hold" or arg5 == "Shoot Hold" then
 arg.Set(v123, false)
 end
 end
@@ -29300,7 +29504,9 @@ v117.release("Aimbot")
 end
 index2._UpdateAim = function(arg, arg2, arg3, arg4)
 local active = arg._active
-if arg4.ShootHold == true then active = arg4.Enabled == true and K.ShootInput ~= nil and K.ShootInput:IsHeld() end
+if arg4.Keybind and arg4.Keybind.Kind == "Shoot Hold" then
+active = arg4.Enabled == true and K.ShootInput ~= nil and K.ShootInput:IsHeld()
+end
 if not active or arg3 == nil or v130(arg3, arg4.ActivationConditions) then
 arg:_Reset()
 return
@@ -50072,6 +50278,7 @@ local index2 = {}
 index2.__index = index2
 index2.new = function(arg, arg2)
 local obj = setmetatable({ _trove = v116.new("tripmine"), _playerContext = arg, _duelers = arg2, _tripmineDataByHitbox = {} }, index2)
+obj._esp = obj._trove:Add(K.TripmineESP.new(arg,v115))
 obj:_Initialize()
 return obj
 end
@@ -50108,6 +50315,7 @@ end
 trove:Connect(v117:GetInstanceAddedSignal("SubspaceTripmine"), fn36)
 end
 index2.Update = function(arg)
+arg._esp:Update()
 if not v115.Data.SubspaceTripmines.AutoTrigger then
 return
 end
@@ -54057,7 +54265,7 @@ return h6.c
 end
 end
 do
-local function fn35() tbl17 .aF(); tbl17 .aE();local I,W,N,P,a= tbl17 .dX(), tbl17 .h5(), tbl17 .h6(), tbl17 .h3(), tbl17 .a7();local function l(e,c)N(e,"Enable Aimbot",{"Always","Toggle","Hold"},{"Aimbot"},true);e:AddToggle({Label="Shoot Hold",Tooltip="While enabled, aim only while holding the native shoot control, mouse fire, or controller trigger. Enable Aimbot first; no extra keybind is required.",Config={"Aimbot","ShootHold"}});local N,E=c.Options,c.Labels;e:AddMultiDropdown({Label="Activation Rules",Options=P(N),Default=I(a(N)),Config={"Aimbot","ActivationConditions"},Labels=E});e:AddSlider({Label="Reaction Delay (s)",Min=0,Max=2,Step=0.01,Config={"Aimbot","ReactionTime"}});e:AddSlider({Label="Switch Delay (s)",Min=0,Max=2,Step=0.01,Config={"Aimbot","SwitchDelay"}});c={"Lock","Linear","Spring","EaseIn","EaseOut","LegitLock"};table.insert(c,3,"AI");table.insert(c,"Smoothlock");table.insert(c,"Deathlock");table.insert(c,"Shakylock");E=e:AddDropdown({Label="Aim Mode",Options=c,Labels={EaseIn="Ease In",EaseOut="Ease Out",LegitLock="Legit Lock"},Config={"Aimbot","Mode","Type"}});e:AddGroup({Source=E,Option="Linear"}):AddSlider({Label="Linear Speed",Min=0.01,Max=1,Step=0.01,Config={"Aimbot","Mode","Speed"}});e:AddGroup({Source=E,Option="LegitLock"}):AddSlider({Label="Legit Lock Speed",Min=0.01,Max=1,Step=0.01,Config={"Aimbot","Mode","LegitSpeed"}});e:AddGroup({Source=E,Option="EaseIn"}):AddSlider({Label="Ease In Speed",Min=0.01,Max=1,Step=0.01,Config={"Aimbot","Mode","Speed"}});e:AddGroup({Source=E,Option="EaseOut"}):AddSlider({Label="Ease Out Speed",Min=0.01,Max=1,Step=0.01,Config={"Aimbot","Mode","Speed"}});e:AddGroup({Source=E,Option="AI"}):AddSlider({Label="AI Speed",Min=0.01,Max=1,Step=0.01,Config={"Aimbot","Mode","Speed"}});e:AddGroup({Source=E,Option="Spring"}):AddSlider({Label="Spring Speed",Min=0.01,Max=1,Step=0.01,Config={"Aimbot","Mode","Speed"}});do local g=e:AddGroup({Source=E,Option="Smoothlock"});g:AddSlider({Label="Smoothlock Speed",Min=0.01,Max=1,Step=0.01,Config={"Aimbot","Mode","Speed"}});local okG,errG=pcall(function()g:AddSlider({Label="Smoothlock Stickiness (%)",Min=0,Max=100,Step=1,Config={"Aimbot","Mode","Stickiness"}});end);if not okG then warn("[Smoothlock] stickiness slider failed: "..tostring(errG));end;end;do local g=e:AddGroup({Source=E,Option="Shakylock"});g:AddSlider({Label="Shaky Speed",Min=0.01,Max=1,Step=0.01,Config={"Aimbot","Mode","Speed"}});local okS,errS=pcall(function()g:AddSlider({Label="Shake Amount (px)",Min=0,Max=40,Step=0.5,Config={"Aimbot","Mode","Shake"}});end);if not okS then warn("[Shakylock] shake slider failed: "..tostring(errS));end;end;e:AddToggle({Label="Attack Monsters",Height=24,Tooltip="Also aim at the tower monsters (Aimbot and Silent Aim both).",Config={"Aimbot","TargetMonsters"}});end;local function I(N)local P=N:AddToggle({Label="Enable Target Lock",Config={"Aimbot","TargetLock","Enabled"}});local a=N:AddKeybind({Row=P.Row,Modes={"Tap"},Default={Key="None",Mode="Tap"},InKeybindList=true,ListLabel="Target Lock",ConfigMap={Key={"Aimbot","TargetLock","Bind"},ShowInList={"Aimbot","TargetLock","BindShowInList"},Invisible={"Aimbot","TargetLock","BindInvisible"}}});a:SetFeatureEnabled(P.Value==true);P:Connect(P.ValueChanged,function(e)a:SetFeatureEnabled(e==true);end);N:AddGroup({Source=P}):AddDropdown({Label="Lock Mode",Options={"ToggleLock","AutoLock","ManualOnly"},Labels={ToggleLock="Toggle Lock",AutoLock="Auto Lock",ManualOnly="Manual Only"},Config={"Aimbot","TargetLock","Mode"}});end;return function(N,P)local a,e=N:AddSection({Title="Activation",Side="left"}),N:AddSection({Title="Target Lock",Side="right"});if P.PinHint~=nil then a:AddLabel({Label=P.PinHint});end;l(a,P.ActivationConditions);I(e);return W(N,"Aimbot",P);end;end
+local function fn35() tbl17 .aF(); tbl17 .aE();local I,W,N,P,a= tbl17 .dX(), tbl17 .h5(), tbl17 .h6(), tbl17 .h3(), tbl17 .a7();local function l(e,c)N(e,"Enable Aimbot",{"Always","Toggle","Hold","Shoot Hold"},{"Aimbot"},true);local N,E=c.Options,c.Labels;e:AddMultiDropdown({Label="Activation Rules",Options=P(N),Default=I(a(N)),Config={"Aimbot","ActivationConditions"},Labels=E});e:AddSlider({Label="Reaction Delay (s)",Min=0,Max=2,Step=0.01,Config={"Aimbot","ReactionTime"}});e:AddSlider({Label="Switch Delay (s)",Min=0,Max=2,Step=0.01,Config={"Aimbot","SwitchDelay"}});c={"Lock","Linear","Spring","EaseIn","EaseOut","LegitLock"};table.insert(c,3,"AI");table.insert(c,"Smoothlock");table.insert(c,"Deathlock");table.insert(c,"Shakylock");E=e:AddDropdown({Label="Aim Mode",Options=c,Labels={EaseIn="Ease In",EaseOut="Ease Out",LegitLock="Legit Lock"},Config={"Aimbot","Mode","Type"}});e:AddGroup({Source=E,Option="Linear"}):AddSlider({Label="Linear Speed",Min=0.01,Max=1,Step=0.01,Config={"Aimbot","Mode","Speed"}});e:AddGroup({Source=E,Option="LegitLock"}):AddSlider({Label="Legit Lock Speed",Min=0.01,Max=1,Step=0.01,Config={"Aimbot","Mode","LegitSpeed"}});e:AddGroup({Source=E,Option="EaseIn"}):AddSlider({Label="Ease In Speed",Min=0.01,Max=1,Step=0.01,Config={"Aimbot","Mode","Speed"}});e:AddGroup({Source=E,Option="EaseOut"}):AddSlider({Label="Ease Out Speed",Min=0.01,Max=1,Step=0.01,Config={"Aimbot","Mode","Speed"}});e:AddGroup({Source=E,Option="AI"}):AddSlider({Label="AI Speed",Min=0.01,Max=1,Step=0.01,Config={"Aimbot","Mode","Speed"}});e:AddGroup({Source=E,Option="Spring"}):AddSlider({Label="Spring Speed",Min=0.01,Max=1,Step=0.01,Config={"Aimbot","Mode","Speed"}});do local g=e:AddGroup({Source=E,Option="Smoothlock"});g:AddSlider({Label="Smoothlock Speed",Min=0.01,Max=1,Step=0.01,Config={"Aimbot","Mode","Speed"}});local okG,errG=pcall(function()g:AddSlider({Label="Smoothlock Stickiness (%)",Min=0,Max=100,Step=1,Config={"Aimbot","Mode","Stickiness"}});end);if not okG then warn("[Smoothlock] stickiness slider failed: "..tostring(errG));end;end;do local g=e:AddGroup({Source=E,Option="Shakylock"});g:AddSlider({Label="Shaky Speed",Min=0.01,Max=1,Step=0.01,Config={"Aimbot","Mode","Speed"}});local okS,errS=pcall(function()g:AddSlider({Label="Shake Amount (px)",Min=0,Max=40,Step=0.5,Config={"Aimbot","Mode","Shake"}});end);if not okS then warn("[Shakylock] shake slider failed: "..tostring(errS));end;end;e:AddToggle({Label="Attack Monsters",Height=24,Tooltip="Also aim at the tower monsters (Aimbot and Silent Aim both).",Config={"Aimbot","TargetMonsters"}});end;local function I(N)local P=N:AddToggle({Label="Enable Target Lock",Config={"Aimbot","TargetLock","Enabled"}});local a=N:AddKeybind({Row=P.Row,Modes={"Tap"},Default={Key="None",Mode="Tap"},InKeybindList=true,ListLabel="Target Lock",ConfigMap={Key={"Aimbot","TargetLock","Bind"},ShowInList={"Aimbot","TargetLock","BindShowInList"},Invisible={"Aimbot","TargetLock","BindInvisible"}}});a:SetFeatureEnabled(P.Value==true);P:Connect(P.ValueChanged,function(e)a:SetFeatureEnabled(e==true);end);N:AddGroup({Source=P}):AddDropdown({Label="Lock Mode",Options={"ToggleLock","AutoLock","ManualOnly"},Labels={ToggleLock="Toggle Lock",AutoLock="Auto Lock",ManualOnly="Manual Only"},Config={"Aimbot","TargetLock","Mode"}});end;return function(N,P)local a,e=N:AddSection({Title="Activation",Side="left"}),N:AddSection({Title="Target Lock",Side="right"});if P.PinHint~=nil then a:AddLabel({Label=P.PinHint});end;l(a,P.ActivationConditions);I(e);return W(N,"Aimbot",P);end;end
 tbl17.h7 = function()
 local h7 = tbl17.cache.h7
 if not h7 then
@@ -54829,7 +55037,7 @@ return is.c
 end
 end
 do
-local function fn35() tbl17 .aE();local I= tbl17 .h6();local function l(W,N,P,a,e)W:AddGroup({Source=I(W,N,{"Always","Toggle","Hold"},{"Movement",P},a)}):AddSlider({Label=e.Label,Min=e.Min,Max=e.Max,Step=e.Step,Config={"Movement",P,"Speed"}});end;return function(W)local N,P=W:AddSection({Title="Ground",Side="left"}),W:AddSection({Title="Air",Side="right"});l(N,"Walk Speed","WalkSpeed",true,{Label="Multiplier",Min=1,Max=10,Step=0.01});l(N,"Sliding","Sliding",true,{Label="Multiplier",Min=1,Max=10,Step=0.01});I(N,"Hyper Slide",{"Always","Toggle","Hold"},{"Movement","HyperSlide"},true);I(N,"Noclip",{"Always","Toggle","Hold"},{"Movement","Noclip"},true);do local G=N:AddGroup({Source=I(N,"Underground",{"Always","Toggle","Hold"},{"Movement","Underground"},true)});G:AddSlider({Label="Depth",Min=5,Max=15,Step=1,Config={"Movement","Underground","Speed"}});G:AddDropdown({Label="Mode",Options={"Desync","Under"},Config={"Movement","Underground","Mode"}});end;l(N,"Auto Strafe","AutoStrafe",true,{Label="Speed",Min=1,Max=200});l(P,"Jump Power","JumpPower",false,{Label="Multiplier",Min=0.1,Max=10,Step=0.01});l(P,"Flight","Flight",true,{Label="Speed",Min=25,Max=500});P:AddToggle({Label="Infinite Double Jumps",Config={"ItemModifiers","InfiniteDoubleJumps"}});N=P:AddGroup({Source=I(P,"Long Jump",{"Tap"},{"Movement","LongJump"},true)});N:AddDropdown({Label="Mode",Options={"Under Feet","Camera Look"},Config={"Movement","LongJump","Mode"}});N:AddSlider({Label="Force",Min=0,Max=300,Config={"Movement","LongJump","Force"}});N:AddSlider({Label="Upward Velocity",Min=0,Max=200,Config={"Movement","LongJump","UpwardVelocity"}});N:AddSlider({Label="Behind Offset",Min=0,Max=8,Step=0.1,Config={"Movement","LongJump","Behind"}});end;end
+local function fn35() tbl17 .aE();local I= tbl17 .h6();local function l(W,N,P,a,e)W:AddGroup({Source=I(W,N,{"Always","Toggle","Hold"},{"Movement",P},a)}):AddSlider({Label=e.Label,Min=e.Min,Max=e.Max,Step=e.Step,Config={"Movement",P,"Speed"}});end;return function(W)local N,P=W:AddSection({Title="Ground",Side="left"}),W:AddSection({Title="Air",Side="right"});l(N,"Walk Speed","WalkSpeed",true,{Label="Multiplier",Min=1,Max=10,Step=0.01});l(N,"Sliding","Sliding",true,{Label="Multiplier",Min=1,Max=10,Step=0.01});I(N,"Hyper Slide",{"Always","Toggle","Hold"},{"Movement","HyperSlide"},true);I(N,"Noclip",{"Always","Toggle","Hold"},{"Movement","Noclip"},true);do local G=N:AddGroup({Source=I(N,"Underground",{"Always","Toggle","Hold"},{"Movement","Underground"},true)});G:AddSlider({Label="Depth",Min=5,Max=15,Step=1,Config={"Movement","Underground","Speed"}});G:AddDropdown({Label="Mode",Options={"Desync","Under"},Config={"Movement","Underground","Mode"}});end;l(N,"Auto Strafe","AutoStrafe",true,{Label="Speed",Min=1,Max=200});l(P,"Jump Power","JumpPower",false,{Label="Multiplier",Min=0.1,Max=10,Step=0.01});l(P,"Flight","Flight",true,{Label="Speed",Min=25,Max=500});P:AddToggle({Label="Airslide",Tooltip="Sets ExtraFloorRaycastDistanceHipHeightPercent while enabled. Requires executor flag support; Off restores the prior value if readable, otherwise resets to 0.",Config={"Movement","Airslide","Enabled"}});P:AddToggle({Label="Infinite Double Jumps",Config={"ItemModifiers","InfiniteDoubleJumps"}});N=P:AddGroup({Source=I(P,"Long Jump",{"Tap"},{"Movement","LongJump"},true)});N:AddDropdown({Label="Mode",Options={"Under Feet","Camera Look"},Config={"Movement","LongJump","Mode"}});N:AddSlider({Label="Force",Min=0,Max=300,Config={"Movement","LongJump","Force"}});N:AddSlider({Label="Upward Velocity",Min=0,Max=200,Config={"Movement","LongJump","UpwardVelocity"}});N:AddSlider({Label="Behind Offset",Min=0,Max=8,Step=0.1,Config={"Movement","LongJump","Behind"}});end;end
 tbl17.it = function()
 local it = tbl17.cache.it
 if not it then
@@ -55152,7 +55360,7 @@ return iz.c
 end
 end
 do
-local function fn35() tbl17 .aE(); tbl17 .hN();local I,W,N,P,a,e= tbl17 .iB(), tbl17 .iL(), tbl17 .iQ(), tbl17 .iR(), tbl17 .iZ(),{Visuals="rbxassetid://127234874352422",PlayerEsp="rbxassetid://85332511060401",Crosshair="rbxassetid://83752373575368",Weapon="rbxassetid://121406454377051",Camera="rbxassetid://114084146151777",Sound="rbxassetid://102139623610548"};return function(l,c)local E=c:AddTab({Label="Visuals",Icon=e.Visuals,Description="Player information, crosshair, weapon, camera, and sound visuals."});N(l,c,(E:AddTab({Label="Player ESP",Icon=e.PlayerEsp,Description="Player overlays, team-specific styling, and a synchronized preview."}):Grid({Columns=2})));W(l,c,(E:AddTab({Label="Crosshair",Icon=e.Crosshair,Description="Crosshair lines, images, text, motion, and target-follow effects."}):Grid({Columns=2})));a((E:AddTab({Label="Weapon Visuals",Icon=e.Weapon,Description="Viewmodel position, materials, motion, and projectile effects."}):Grid({Columns=2})));I((E:AddTab({Label="Camera & Screen",Icon=e.Camera,Description="Third person, camera field of view, overlays, and screen scaling."}):Grid({Columns=2})));P((E:AddTab({Label="Sound ESP",Icon=e.Sound,Description="Visualize footsteps and other sounds by source and loudness."}):Grid({Columns=2})));end;end
+local function fn35() tbl17 .aE(); tbl17 .hN();local I,W,N,P,a,e= tbl17 .iB(), tbl17 .iL(), tbl17 .iQ(), tbl17 .iR(), tbl17 .iZ(),{Visuals="rbxassetid://127234874352422",PlayerEsp="rbxassetid://85332511060401",Crosshair="rbxassetid://83752373575368",Weapon="rbxassetid://121406454377051",Camera="rbxassetid://114084146151777",Sound="rbxassetid://102139623610548"};return function(l,c)local E=c:AddTab({Label="Visuals",Icon=e.Visuals,Description="Player information, crosshair, weapon, camera, and sound visuals."});N(l,c,(E:AddTab({Label="Player ESP",Icon=e.PlayerEsp,Description="Player overlays, team-specific styling, and a synchronized preview."}):Grid({Columns=2})));W(l,c,(E:AddTab({Label="Crosshair",Icon=e.Crosshair,Description="Crosshair lines, images, text, motion, and target-follow effects."}):Grid({Columns=2})));a((E:AddTab({Label="Weapon Visuals",Icon=e.Weapon,Description="Viewmodel position, materials, motion, and projectile effects."}):Grid({Columns=2})));I((E:AddTab({Label="Camera & Screen",Icon=e.Camera,Description="Third person, camera field of view, overlays, and screen scaling."}):Grid({Columns=2})));P((E:AddTab({Label="Sound ESP",Icon=e.Sound,Description="Visualize footsteps and other sounds by source and loudness."}):Grid({Columns=2})));K.BuildTripmineEspUI((E:AddTab({Label="World ESP",Icon=e.PlayerEsp,Description="Subspace Tripmine labels and outlines."}):Grid({Columns=2})));end;end
 tbl17.i_ = function()
 local i = tbl17.cache.i_
 if not i then
@@ -64413,6 +64621,7 @@ local v198 = v147:Add(v148.new(v190, playerTags))
 K.HackerDetector = v198
 local v199 = v147:Add(v164.new(v190))
 K.CombatQoLInst = v147:Add(K.CombatQoL.new(v199, tbl17.bG()))
+v147:Add(K.Airslide.new(tbl17.bG()))
 v185(storeProfiles, v147, v199)
 local v200 = v147:Add(v138.new(v190, v199))
 local v201 = v147:Add(v183.new(v199, v200))
