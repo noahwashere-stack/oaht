@@ -29,7 +29,7 @@ while not ready() and os.clock() < deadline do
 task.wait(0.1)
 end
 end
-K.Build = "Oahtware: background diagnostic IO test, gameplay/config features unchanged"
+K.Build = "Oahtware: budgeted name-spoofer identity refresh, uncapped"
 warn("[Kicia Rebuild] build " .. K.Build)
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -40,6 +40,191 @@ local HttpService = game:GetService("HttpService")
 local SoundService = game:GetService("SoundService")
 local Lighting = game:GetService("Lighting")
 local player = Players.LocalPlayer
+-- Name spoofing is change-driven: identity callbacks enqueue a refresh instead
+-- of rescanning whole GUI trees and reconnecting every label synchronously.
+do
+local Names={}
+Names.__index=Names
+function Names.new(identities,players)
+return setmetatable({_identities=identities,_players=players,_entries={},_labels={},_indices={},
+_roots={},_scans={},_scanHead=1,_scanTail=0,_pending={},_pendingSet={},_head=1,_tail=0,
+_generation=0,_candidatesDirty=true,_candidates={},_dead=setmetatable({},{__mode="k"}),_destroyed=false},Names)
+end
+function Names:_Checkpoint()
+self._operations+=1
+if self._operations>=512 or os.clock()-self._slice>=0.001 then
+local trace=K.HitchTrace
+if trace then trace:Record("worker:GUI names slice",os.clock()-self._slice) end
+self._operations=0
+ task.wait()
+ self._slice=os.clock()
+end
+end
+function Names:_BuildCandidates()
+local candidates={}
+for _,player in ipairs(self._players:GetPlayers()) do
+local name,display=player.Name,player.DisplayName
+local presented=self._identities:GetPresented(player)
+local presentedDisplay=self._identities:GetPresentedDisplay(player)
+if type(name)=="string" and name~="" and type(presented)=="string" and name~=presented then
+candidates[#candidates+1]={Name=name,Replacement=presented}
+end
+if type(display)=="string" and display~="" and type(presentedDisplay)=="string" and display~=presentedDisplay then
+-- The same source/replacement pair must not be applied twice when Name == DisplayName.
+if display~=name or presentedDisplay~=presented then
+candidates[#candidates+1]={Name=display,Replacement=presentedDisplay}
+end
+end
+end
+self._candidates=candidates;self._candidatesDirty=false
+end
+function Names:_Rewrite(text)
+-- Match the source text once: an alias containing a real name must not be
+-- recursively rewritten by a later candidate or by an overlapping root scan.
+local from,parts=1,nil
+while true do
+local first,last,replacement
+for _,candidate in ipairs(self._candidates) do
+local a,b=text:find(candidate.Name,from,true)
+if a and (not first or a<first or (a==first and b>last)) then
+first,last,replacement=a,b,candidate.Replacement
+end
+end
+if not first then break end
+if not parts then parts={} end
+if first>from then parts[#parts+1]=text:sub(from,first-1) end
+parts[#parts+1]=replacement
+from=last+1
+end
+if not parts then return text end
+if from<=#text then parts[#parts+1]=text:sub(from) end
+return table.concat(parts)
+end
+function Names:_Forget(label,restore)
+local entry=self._entries[label]
+if not entry then return end
+self._entries[label]=nil;self._pendingSet[label]=nil
+if entry.TextChangedConnection then entry.TextChangedConnection:Disconnect() end
+if entry.DestroyingConnection then entry.DestroyingConnection:Disconnect() end
+if restore and entry.OriginalText~=entry.SpoofedText then
+pcall(function()if label.Text==entry.SpoofedText then label.Text=entry.OriginalText end end)
+end
+local index=self._indices[label]
+if index then
+local last=self._labels[#self._labels]
+self._labels[index]=last;self._labels[#self._labels]=nil
+self._indices[label]=nil
+if last~=label then self._indices[last]=index end
+if self._refreshCursor and index<self._refreshCursor then self._refreshCursor=index end
+end
+end
+function Names:_Track(label)
+local entry=self._entries[label]
+if entry then return entry end
+entry={OriginalText=label.Text,SpoofedText=label.Text,Version=-1,Writing=false}
+self._entries[label]=entry
+self._labels[#self._labels+1]=label;self._indices[label]=#self._labels
+entry.TextChangedConnection=label:GetPropertyChangedSignal("Text"):Connect(function()
+if not entry.Writing and not self._destroyed and label.Text~=entry.SpoofedText then
+entry.OriginalText=label.Text
+self:_Enqueue(label)
+end
+end)
+entry.DestroyingConnection=label.Destroying:Connect(function()self._dead[label]=true;self:_Forget(label,false)end)
+return entry
+end
+function Names:_Apply(label)
+if self._dead[label] or label.Parent==nil then return end
+local entry=self:_Track(label)
+local current=label.Text
+if entry.Version==self._generation and current==entry.SpoofedText then return end
+-- Capture game-side text updates, never treat our previous alias as the original.
+if current~=entry.SpoofedText then entry.OriginalText=current end
+local replacement=self:_Rewrite(entry.OriginalText)
+entry.SpoofedText=replacement;entry.Version=self._generation
+if current~=replacement then
+entry.Writing=true
+local ok,err=pcall(function()label.Text=replacement end)
+entry.Writing=false
+if not ok then error(err,0) end
+end
+end
+function Names:_Enqueue(label)
+if self._destroyed or self._dead[label] or not (label:IsA("TextLabel") or label:IsA("TextButton")) then return end
+local entry=self._entries[label]
+if entry and entry.Version==self._generation and label.Text==entry.SpoofedText then return end
+if self._pendingSet[label] then return end
+self._tail+=1;self._pending[self._tail]=label;self._pendingSet[label]=true
+self:_StartWorker()
+end
+function Names:Invalidate()
+if self._destroyed then return end
+self._generation+=1;self._candidatesDirty=true;self._refreshCursor=1
+self:_StartWorker()
+end
+function Names:AddRoot(root,owner)
+if self._destroyed or not root or self._roots[root] then return end
+local entry={Root=root,Stack={root},Active=true}
+self._roots[root]=entry
+entry.Connection=root.DescendantAdded:Connect(function(node)self:_Enqueue(node)end)
+self._scanTail+=1;self._scans[self._scanTail]=entry
+if owner then owner:Add(function()
+if self._roots[root]~=entry then return end
+self._roots[root]=nil;entry.Active=false;table.clear(entry.Stack)
+entry.Connection:Disconnect()
+end) end
+self:_StartWorker()
+end
+function Names:_StartWorker()
+if self._worker or self._destroyed then return end
+self._worker=task.defer(function()
+self._slice=os.clock();self._operations=0
+while not self._destroyed do
+if self._candidatesDirty then self:_BuildCandidates() end
+local label
+if self._head<=self._tail then
+label=self._pending[self._head];self._pending[self._head]=nil;self._head+=1
+self._pendingSet[label]=nil
+elseif self._refreshCursor then
+label=self._labels[self._refreshCursor]
+if label then self._refreshCursor+=1 else self._refreshCursor=nil end
+elseif self._scanHead<=self._scanTail then
+local scan=self._scans[self._scanHead]
+local node=scan.Active and table.remove(scan.Stack) or nil
+if node then
+if node:IsA("TextLabel") or node:IsA("TextButton") then label=node end
+for _,child in ipairs(node:GetChildren()) do scan.Stack[#scan.Stack+1]=child end
+else
+self._scans[self._scanHead]=nil;self._scanHead+=1
+end
+else break end
+if label then
+local ok=pcall(self._Apply,self,label)
+if not ok then self:_Forget(label,false) end
+end
+self:_Checkpoint()
+end
+local trace=K.HitchTrace
+if trace then trace:Record("worker:GUI names slice",os.clock()-self._slice) end
+-- Queues are cleared only after all work settles; identity changes during a
+-- yielded slice reset the cursor and are consumed by this same worker.
+self._pending={};self._pendingSet={};self._head=1;self._tail=0
+self._scans={};self._scanHead=1;self._scanTail=0
+self._worker=nil
+end)
+end
+function Names:Destroy()
+if self._destroyed then return end
+self._destroyed=true
+if self._worker then pcall(task.cancel,self._worker);self._worker=nil end
+for _,root in pairs(self._roots) do root.Active=false;root.Connection:Disconnect() end
+table.clear(self._roots)
+while #self._labels>0 do self:_Forget(self._labels[#self._labels],true) end
+table.clear(self._pending);table.clear(self._pendingSet);table.clear(self._scans);table.clear(self._candidates)
+end
+K.BudgetedGuiNames=Names
+end
+
 -- Visual-only mobile firing feedback. Uses ordinary GUI objects and render callbacks.
 do
 local Indicator = {}
@@ -86,19 +271,21 @@ end
 local automaticFlags = {"Automatic", "IsAutomatic", "AutoFire", "FullAuto", "Continuous"}
 local function continuous(weapon)
 local info = weapon and weapon.Info or {}
+local name = string.lower(tostring(weapon and weapon.Name or ""))
+if name:find("sniper",1,true) or name=="handgun" or name=="revolver" or name:find("crossbow",1,true) then return false end
 for _, key in ipairs(automaticFlags) do
 if type(info[key]) == "boolean" then return info[key] end
 end
 local mode = info.FireMode and normalized(info.FireMode) or ""
 if mode == "auto" or mode == "automatic" or mode == "fullauto" then return true end
-if mode == "semi" or mode == "semiauto" or mode == "single" or mode == "burst" then return false end
+if mode == "semi" or mode == "semiauto" or mode == "semiautomatic" or mode == "single" or mode == "singlefire" or mode == "burst" or mode == "burstfire" or mode == "boltaction" then return false end
 local spam = info.InputSpammingEnabled
 if type(spam) == "table" then
 local value = spam.StartShooting
 return value ~= nil and value ~= false
 end
--- Older weapon definitions expose only their firing interval.
-return (tonumber(info.ShootCooldown) or 1) <= 0.2
+-- Unknown weapons are not assumed automatic just because they have a short cooldown.
+return false
 end
 local function sample(weapon)
 local inner = weapon and weapon.Inner
@@ -161,6 +348,21 @@ end
 if self._manual and visible(self._manual, gui) then return self._manual end
 return nil
 end
+function Indicator:_RememberIdle(container, icon)
+if self._idleContainer == container and self._idleIcon == icon then return end
+self._idleContainer, self._idleIcon = container, icon
+self._idleIconAlpha = icon.ImageTransparency
+self._idleIconColor = icon.ImageColor3 == blue and Color3.fromRGB(255,255,255) or icon.ImageColor3
+end
+function Indicator:_ShowReleased()
+local button,container,icon=self._button,self._nativeContainer,self._nativeIcon
+local gui=player:FindFirstChild("PlayerGui")
+if not button or not gui or not visible(button,gui) or not container or container.Parent~=button or not icon or icon.Parent~=container then self:_ClearVisual() return end
+self:_RememberIdle(container,icon)
+self:_SetNative(container,"ImageTransparency",1)
+self:_SetNative(icon,"ImageTransparency",self._idleIconAlpha or 0)
+self:_SetNative(icon,"ImageColor3",self._idleIconColor or Color3.fromRGB(255,255,255))
+end
 function Indicator:_Show()
 local gui = player:FindFirstChild("PlayerGui")
 if not gui then self:_ClearVisual() return end
@@ -194,6 +396,7 @@ warn("[Oahtware] mobile_shoot is missing its native IconContainer/Icon artwork; 
 end
 return
 end
+self:_RememberIdle(container,icon)
 -- Recorded native shared-button pressed styling. Keep the game's image assets.
 -- The visible blue appearance is in these existing ImageLabels, not PressedImage.
 self:_SetNative(container, "ImageTransparency", 0)
@@ -206,7 +409,26 @@ self._weapon = weapon
 self._cooldown, self._ammo, self._shots = sample(weapon)
 self._firing, self._held = false, false
 self._pulseUntil, self._pendingUntil = 0, 0
+self._semiReleaseUntil, self._semiQueued, self._semiConfirmUntil, self._lastSemiObserved = 0, false, nil, nil
 self:_ClearVisual()
+end
+-- Semi-auto feedback: a brief press, then at least 0.2 s visibly released.
+-- This queue affects artwork only; it never throttles weapon input or damage.
+function Indicator:_StartSemiPulse(now)
+self._pulseUntil = now + 0.08
+self._semiReleaseUntil = self._pulseUntil + 0.2
+self._semiQueued = false
+end
+function Indicator:_QueueSemiPulse(observed)
+local now = os.clock()
+if observed then
+if self._semiConfirmUntil and now <= self._semiConfirmUntil then return end
+if self._lastSemiObserved and now - self._lastSemiObserved < 0.06 then return end
+self._lastSemiObserved = now
+end
+if now < self._pulseUntil then return end -- never extend a press into a hold
+if now < (self._semiReleaseUntil or 0) then self._semiQueued = true; return end
+self:_StartSemiPulse(now)
 end
 function Indicator:_PollShot()
 local cooldown, ammo, shots = sample(self._weapon)
@@ -215,20 +437,21 @@ or (ammo and self._ammo and ammo < self._ammo)
 or (shots and self._shots and shots > self._shots)
 self._cooldown, self._ammo, self._shots = cooldown, ammo, shots
 if fired and (self._firing or os.clock() <= self._pendingUntil) and not continuous(self._weapon) then
-self._pulseUntil = os.clock() + 0.5
+self:_QueueSemiPulse(true)
 end
 return fired == true
 end
 function Indicator:_Render(skipPoll)
 if self._destroyed then return end
 if not skipPoll then self:_PollShot() end
+if self._semiQueued and os.clock() >= (self._semiReleaseUntil or 0) then self:_StartSemiPulse(os.clock()) end
 local hasAmmo = self._ammo == nil or self._ammo > 0
 if (self._held and hasAmmo) or os.clock() < self._pulseUntil then
 self:_Show()
 else
-self:_ClearVisual()
+if not continuous(self._weapon) and os.clock() < (self._semiReleaseUntil or 0) then self:_ShowReleased() else self:_ClearVisual() end
 -- No idle render callback after firing/pending feedback has finished.
-if not self._firing and os.clock() > self._pendingUntil and self._bound then
+if not self._firing and not self._semiQueued and os.clock() > self._pendingUntil and os.clock() >= (self._semiReleaseUntil or 0) and self._bound then
 RunService:UnbindFromRenderStep(self._bindName)
 self._bound = false
 end
@@ -251,14 +474,19 @@ if self._firing then self._pendingUntil = os.clock() + 0.15 end
 local observed = self:_PollShot()
 -- A single request can precede the client's ammo/cooldown update by a frame.
 -- Only the rising edge gets a fallback pulse; repeated requests cannot extend it.
-if rising and not observed and not continuous(weapon) and (self._ammo == nil or self._ammo > 0) then self._pulseUntil = os.clock() + 0.5 end
-if self._firing or os.clock() < self._pulseUntil or os.clock() <= self._pendingUntil then self:_StartRender() end
+if rising and not continuous(weapon) then
+if observed or self._ammo == nil or self._ammo > 0 then self:_QueueSemiPulse(false) end
+-- Cooldown/ammo replication for this request confirms it, not another visual shot.
+self._semiConfirmUntil = os.clock() + 0.15
+end
+if self._firing or self._semiQueued or os.clock() < self._pulseUntil or os.clock() <= self._pendingUntil then self:_StartRender() end
 self:_Render(true)
 end
 function Indicator:SetActive(active)
 if active then self:SetFiring(true, self._weapon) return end
 self._firing, self._held = false, false
 self._pulseUntil, self._pendingUntil = 0, 0
+self._semiReleaseUntil, self._semiQueued, self._semiConfirmUntil, self._lastSemiObserved = 0, false, nil, nil
 self:_ClearVisual()
 if self._bound then RunService:UnbindFromRenderStep(self._bindName); self._bound = false end
 end
@@ -623,6 +851,492 @@ state.state, state.beat = "clean", os.time()
 saveState()
 end)
 end
+-- Shared weapon classification and input-only Shoot Hold. No new game hooks.
+do
+local flags = {"Automatic", "IsAutomatic", "AutoFire", "FullAuto", "Continuous"}
+function K.IsContinuousWeapon(weapon)
+local info = weapon and weapon.Info or {}
+local name = string.lower(tostring(weapon and weapon.Name or ""))
+-- Known single-shot families must not become held fire through interval heuristics.
+if name:find("sniper", 1, true) or name == "handgun" or name == "revolver" or name:find("crossbow", 1, true) then return false end
+for _, key in ipairs(flags) do if type(info[key]) == "boolean" then return info[key] end end
+local mode = string.lower(tostring(info.FireMode or "")):gsub("[%s_%-]", "")
+if mode == "auto" or mode == "automatic" or mode == "fullauto" then return true end
+if mode == "semi" or mode == "semiauto" or mode == "semiautomatic" or mode == "single" or mode == "singlefire" or mode == "burst" or mode == "burstfire" or mode == "boltaction" then return false end
+local spam = info.InputSpammingEnabled
+if type(spam) == "table" then return spam.StartShooting ~= nil and spam.StartShooting ~= false end
+-- Unknown guns are pulsed conservatively, not guessed automatic from fire rate.
+return false
+end
+function K.IsSniperWeapon(weapon)
+local info = weapon and weapon.Info or {}
+local name = string.lower(tostring(weapon and weapon.Name or ""))
+local category = string.lower(tostring(info.WeaponType or info.Category or info.Class or ""))
+return name:find("sniper", 1, true) ~= nil or category:find("sniper", 1, true) ~= nil or info.IsSniper == true
+end
+local QoL = {}
+QoL.__index = QoL
+function QoL.new(context, config)
+local self = setmetatable({_context=context, _config=config, _connections={}, _buttonConnections={},
+_touches={}, _gamepad=false, _focused=true, _destroyed=false, _nextBind=0}, QoL)
+self._uis = game:GetService("UserInputService")
+self._player = game:GetService("Players").LocalPlayer
+local function connect(signal, callback)
+local connection = signal:Connect(callback)
+table.insert(self._connections, connection)
+end
+connect(self._uis.InputBegan, function(input, processed)
+if not processed and input.KeyCode == Enum.KeyCode.ButtonR2 then self._gamepad = true end
+end)
+connect(self._uis.InputEnded, function(input)
+self._touches[input] = nil
+if input.KeyCode == Enum.KeyCode.ButtonR2 then self._gamepad = false end
+end)
+connect(self._uis.WindowFocusReleased, function() self._focused=false;self:_ClearInput() end)
+connect(self._uis.WindowFocused, function() self._focused=true end)
+connect(context.ContextRemoved, function() self:_ClearInput(); self:_CancelReload() end)
+connect(self._player.CharacterRemoving, function() self:_ClearInput(); self:_CancelReload() end)
+K.ShootInput = self
+return self
+end
+function QoL:_ClearInput()
+table.clear(self._touches)
+self._gamepad = false
+end
+function QoL:_BindButton()
+local playerGui = self._player:FindFirstChild("PlayerGui")
+local main = playerGui and playerGui:FindFirstChild("MainGui")
+local inputs = main and main:FindFirstChild("MobileInputs")
+local buttons = inputs and inputs:FindFirstChild("Buttons")
+local button = buttons and buttons:FindFirstChild("mobile_shoot")
+if button == self._button then return end
+for _, connection in ipairs(self._buttonConnections) do connection:Disconnect() end
+table.clear(self._buttonConnections)
+self:_ClearInput()
+self._button = button
+if button and button:IsA("GuiObject") then
+table.insert(self._buttonConnections, button.InputBegan:Connect(function(input)
+if input.UserInputType == Enum.UserInputType.Touch then self._touches[input] = true end
+end))
+table.insert(self._buttonConnections, button.InputEnded:Connect(function(input) self._touches[input] = nil end))
+end
+end
+function QoL:IsHeld()
+if self._destroyed or not self._focused or self._uis:GetFocusedTextBox() ~= nil then return false end
+if self._uis:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) or self._gamepad then return true end
+local button = self._button
+if button == nil then return false end
+local p = button
+while p and p ~= self._player do
+if p:IsA("GuiObject") and not p.Visible then return false end
+if p:IsA("ScreenGui") and not p.Enabled then return false end
+p = p.Parent
+end
+if not button:IsDescendantOf(self._player) then return false end
+return next(self._touches) ~= nil
+end
+function QoL:_CancelReload()
+self._watchedGun, self._lastAmmo, self._sawReload = nil, nil, false
+self._swap = nil
+end
+function QoL:_UpdateReload(now)
+local cfg = self._config.Data.ItemModifiers
+local inner = self._context.Inner
+if not cfg or cfg.FastReload ~= true or inner == nil or not inner.FighterState.Character.State.Alive then self:_CancelReload() return end
+local behaviors = inner.ItemBehaviors
+local pending = self._swap
+if pending then
+if inner ~= pending.Context or now > pending.Deadline then self:_CancelReload() return end
+local current = behaviors:GetEquipped()
+if current == pending.Melee then
+-- Wait until melee is actually equipped; do not overwrite the equip request in the same frame.
+if not pending.ReturnRequested then pending.ReturnRequested = true; pending.Weapon:Equip() end
+elseif current == pending.Weapon then
+if pending.ReturnRequested then self._swap = nil; self._watchedGun = nil end
+elseif current ~= nil then self:_CancelReload() end -- manual selection wins
+return
+end
+local gun = behaviors:EquippedItemAsGun()
+if gun == nil or (gun.Index ~= 1 and gun.Index ~= 2) then self:_CancelReload() return end
+local ammo = tonumber(gun:GetAmmo())
+if gun ~= self._watchedGun then
+self._watchedGun, self._lastAmmo, self._sawReload = gun, ammo, false
+end
+local reloading = gun:IsReloading()
+if reloading then self._sawReload = true end
+if self._sawReload and ammo and self._lastAmmo and ammo > self._lastAmmo then
+-- Magazine refills only. Do not interrupt a shell-by-shell reload on its first shell.
+local info = gun.Info or {}
+if (info.ReloadsIndividually or info.ReloadOneAtATime or info.ShellReload) and not gun:IsMagFull() then
+self._lastAmmo = ammo
+return
+end
+self._sawReload = false
+local melee
+for _, item in ipairs(behaviors._items or {}) do
+if item.__type == "Melee" then melee = item; break end
+end
+if melee ~= nil then
+self._swap = {Context=inner, Weapon=gun, Melee=melee, Deadline=now+1.5, ReturnRequested=false}
+melee:Equip()
+end
+elseif not reloading then
+self._sawReload = false
+end
+self._lastAmmo = ammo
+end
+function QoL:Update()
+if self._destroyed then return end
+local now = os.clock()
+local aimbot = self._config.Data.Aimbot
+if aimbot and aimbot.Enabled and aimbot.ShootHold then
+if now >= self._nextBind then self._nextBind = now + 0.25; self:_BindButton() end
+else
+self:_ClearInput()
+end
+self:_UpdateReload(now)
+end
+function QoL:Destroy()
+if self._destroyed then return end
+self._destroyed = true
+self:_ClearInput()
+self:_CancelReload()
+for _, connection in ipairs(self._connections) do connection:Disconnect() end
+for _, connection in ipairs(self._buttonConnections) do connection:Disconnect() end
+if K.ShootInput == self then K.ShootInput = nil end
+end
+K.CombatQoL = QoL
+end
+
+-- Change-driven map presets. A single budgeted worker replaces per-instance tasks/scans.
+do
+local blurProperties = {Decal={"Texture"},Texture={"Texture"},MeshPart={"TextureID"},SpecialMesh={"TextureId"},SurfaceAppearance={"ColorMap"}}
+local Modes = {}
+Modes.__index = Modes
+function Modes.new(root, eligible, loadBlur, effectsRoot, protect, invalidateProtection)
+return setmetatable({_root=root, _eligible=eligible, _loadBlur=loadBlur, _mode="Normal",
+_effectsRoot=effectsRoot, _protect=protect, _invalidateProtection=invalidateProtection, _effectWatches={}, _originals={}, _pending={}, _pendingSet={}, _version=0, _running=false, _destroyed=false}, Modes)
+end
+function Modes:_Set(inst, prop, value)
+local ok, original = pcall(function() return inst[prop] end)
+if not ok or original == value then return end
+local record = self._originals[inst]
+if not record then record={}; self._originals[inst]=record end
+if record[prop] == nil then record[prop] = {original} end
+self._writing=true
+local wrote,err=pcall(function() inst[prop] = value end)
+self._writing=false
+if not wrote and not self._writeWarned then self._writeWarned=true;warn("[Texture Swapper] A property could not be changed: "..tostring(err)) end
+end
+function Modes:_DisconnectEffects()
+for _, connections in pairs(self._effectWatches) do
+for _, connection in ipairs(connections) do connection:Disconnect() end
+end
+table.clear(self._effectWatches)
+end
+function Modes:_ForceEffect(inst, prop, value)
+local ok,original=pcall(function()return inst[prop]end)
+if not ok then return end
+local record=self._originals[inst]
+if not record then record={};self._originals[inst]=record end
+if record[prop]==nil then record[prop]={original} end
+self:_Set(inst,prop,value)
+local entry=self._effectWatches[inst]
+if not entry then
+entry={};self._effectWatches[inst]=entry
+-- Short-lived particles/tracers must not accumulate listeners or instance references.
+local ok,connection=pcall(function()
+return inst.Destroying:Connect(function()
+for _,watch in ipairs(entry) do watch:Disconnect() end
+self._effectWatches[inst]=nil
+self._originals[inst]=nil
+end)
+end)
+if ok then table.insert(entry,connection) end
+end
+if entry[prop] then return end
+local success,connection=pcall(function()
+return inst:GetPropertyChangedSignal(prop):Connect(function()
+if not self._destroyed and self._mode=="FPS Booster" then self:_Set(inst,prop,value) end
+end)
+end)
+if success then entry[prop]=true;table.insert(entry,connection) end
+end
+function Modes:_PreserveCosmetic(inst)
+if self._protect and self._invalidateProtection then return self._protect(inst) end
+if self._protect and self._protect(inst) then return true end
+local p=inst
+while p and p~=self._root do
+local name=string.lower(tostring(p.Name or ""))
+if p:IsA("Tool") or p:IsA("Accessory") or p:IsA("Camera") or name:find("viewmodel",1,true)
+or name=="weapons" or name=="droppeditems" or name=="weapon" or name=="arms" or name=="hands" or name=="characters" or name=="avatars" or name=="replicas" then return true end
+if p:IsA("Model") and (p:FindFirstChildOfClass("Humanoid") or p:FindFirstChildOfClass("AnimationController")) then return true end
+local ok,group=pcall(function()return p:GetAttribute("WrapGroup")end)
+if ok and group~=nil then return true end
+p=p.Parent
+end
+return false
+end
+function Modes:_ApplyBoosterEffect(inst)
+if inst==self._effectsRoot then
+self:_ForceEffect(inst,"GlobalShadows",false)
+self:_ForceEffect(inst,"EnvironmentSpecularScale",0)
+return true
+end
+if inst:IsA("ParticleEmitter") or inst:IsA("Trail") or inst:IsA("Beam") or inst:IsA("Smoke") or inst:IsA("Fire") or inst:IsA("Sparkles")
+or inst:IsA("Light") or inst:IsA("PostEffect") or inst:IsA("Clouds") then
+self:_ForceEffect(inst,"Enabled",false)
+if inst:IsA("ParticleEmitter") or inst:IsA("Trail") then pcall(function()inst:Clear()end) end
+return true
+elseif inst:IsA("Atmosphere") then
+self:_ForceEffect(inst,"Density",0);self:_ForceEffect(inst,"Haze",0);self:_ForceEffect(inst,"Glare",0)
+return true
+elseif inst:IsA("Terrain") then
+self:_ForceEffect(inst,"Decoration",false)
+self:_ForceEffect(inst,"WaterWaveSize",0);self:_ForceEffect(inst,"WaterWaveSpeed",0);self:_ForceEffect(inst,"WaterReflectance",0)
+return true
+end
+return false
+end
+function Modes:_Apply(inst)
+if inst~=self._root and inst~=self._effectsRoot and not inst:IsDescendantOf(self._root)
+and not (self._effectsRoot and inst:IsDescendantOf(self._effectsRoot)) then return end
+if inst.Parent == nil and inst~=self._effectsRoot then return end
+if self._mode=="FPS Booster" and self:_ApplyBoosterEffect(inst) then return end
+if not (inst:IsA("BasePart") or inst:IsA("Decal") or inst:IsA("Texture") or inst:IsA("SurfaceAppearance") or inst:IsA("SpecialMesh")) then return end
+if self:_PreserveCosmetic(inst) then self:_RestoreOne(inst);return end
+if not self._eligible(inst) then return end
+local mode = self._mode
+if mode == "Dark Textures" then
+if inst:IsA("BasePart") then
+self:_Set(inst,"Color",Color3.new(0.25,0.25,0.25))
+elseif inst:IsA("Decal") or inst:IsA("Texture") then
+-- Keep the tiled texture border darker than the gray geometry beneath it.
+self:_Set(inst,"Color3",Color3.new(0.15,0.15,0.15))
+elseif inst:IsA("SurfaceAppearance") then
+self:_Set(inst,"Color",Color3.new(0.25,0.25,0.25))
+elseif inst:IsA("SpecialMesh") then self:_Set(inst,"VertexColor",Vector3.new(0.25,0.25,0.25)) end
+elseif mode == "No Textures" or mode == "FPS Booster" then
+if inst:IsA("BasePart") then
+self:_Set(inst,"Material",Enum.Material.SmoothPlastic)
+self:_Set(inst,"MaterialVariant","")
+self:_Set(inst,"Reflectance",0)
+if mode=="FPS Booster" then self:_Set(inst,"CastShadow",false);self:_Set(inst,"Reflectance",0) end
+if inst:IsA("MeshPart") then self:_Set(inst,"TextureID","") end
+elseif inst:IsA("Decal") or inst:IsA("Texture") then
+self:_Set(inst,"Texture","")
+self:_Set(inst,"Transparency",1)
+elseif inst:IsA("SpecialMesh") then self:_Set(inst,"TextureId","")
+elseif inst:IsA("SurfaceAppearance") then
+-- PBR map properties may be write-protected in a live client. Detach, do not destroy,
+-- the appearance object; keeping the exact object allows a lossless reset.
+self:_Set(inst,"Parent",nil)
+end
+elseif mode == "Blurry Textures" and self._blurAsset then
+for _, prop in ipairs(blurProperties[inst.ClassName] or {}) do
+local ok,value=pcall(function()return inst[prop]end)
+if ok and type(value)=="string" and value:match("%f[%d]7658055825%f[%D]") then self:_Set(inst,prop,self._blurAsset) end
+end
+end
+end
+function Modes:_ShouldQueue(node)
+if node:IsA("Humanoid") or node:IsA("AnimationController") then return true end
+if self._mode=="FPS Booster" and (node:IsA("ParticleEmitter") or node:IsA("Trail") or node:IsA("Beam")
+or node:IsA("Smoke") or node:IsA("Fire") or node:IsA("Sparkles") or node:IsA("Light")
+or node:IsA("PostEffect") or node:IsA("Clouds") or node:IsA("Atmosphere") or node:IsA("Terrain")) then return true end
+if not (node:IsA("BasePart") or node:IsA("Decal") or node:IsA("Texture") or node:IsA("SurfaceAppearance") or node:IsA("SpecialMesh")) then return false end
+if not self._originals[node] and self:_PreserveCosmetic(node) then return false end
+return true
+end
+function Modes:_Checkpoint()
+self._operations = (self._operations or 0) + 1
+if self._operations >= 2048 or os.clock() - self._slice >= 0.001 then
+self._operations=0
+ task.wait()
+ self._slice=os.clock()
+end
+end
+function Modes:_RestoreOne(inst)
+local properties=self._originals[inst]
+if not properties then return end
+self._writing=true
+for prop, boxed in pairs(properties) do
+local ok,err=pcall(function()inst[prop]=boxed[1]end)
+if ok then properties[prop]=nil
+elseif not self._restoreWarned then self._restoreWarned=true;warn("[Texture Swapper] Original value could not be restored: "..tostring(err)) end
+end
+self._writing=false
+if next(properties)==nil then self._originals[inst]=nil end
+end
+function Modes:_Restore(batched)
+for inst in pairs(self._originals) do
+self:_RestoreOne(inst)
+if batched then self:_Checkpoint() end
+end
+end
+function Modes:_CancelWorker()
+if self._worker then pcall(task.cancel,self._worker);self._worker=nil end
+self._running=false
+end
+function Modes:Reset(immediate)
+if self._destroyed then return end
+self:_CancelWorker()
+self._mode="Normal";self._version+=1
+if self._connection then self._connection:Disconnect();self._connection=nil end
+if self._effectConnection then self._effectConnection:Disconnect();self._effectConnection=nil end
+if self._removedConnection then self._removedConnection:Disconnect();self._removedConnection=nil end
+self:_DisconnectEffects()
+table.clear(self._pending);table.clear(self._pendingSet)
+if immediate then self._rebuild=false;self:_Restore(false)
+else self._rebuild=true;self:_StartWorker() end
+end
+function Modes:_StartWorker()
+if self._running or self._destroyed then return end
+self._running=true
+self._worker=task.defer(function()
+if self._invalidateProtection then self._invalidateProtection() end
+self._slice=os.clock(); self._operations=0
+while not self._destroyed do
+if self._rebuild then
+self._rebuild=false
+self:_DisconnectEffects()
+self:_Restore(true)
+if self._destroyed then break end
+if self._rebuild then continue end
+local version=self._version
+local mode=self._mode
+if mode=="Blurry Textures" and not self._blurAsset then
+local ok,asset=pcall(self._loadBlur)
+if ok then self._blurAsset=asset else warn("[Texture Swapper] Blurry texture unavailable: "..tostring(asset)) end
+end
+if version~=self._version then continue end
+if mode~="Normal" then
+-- Incremental traversal avoids a workspace:GetDescendants allocation on every change.
+local stack={self._root}
+if mode=="FPS Booster" and self._effectsRoot then table.insert(stack,self._effectsRoot) end
+while #stack>0 and not self._destroyed and version==self._version do
+local node=table.remove(stack)
+if node==self._root or node==self._effectsRoot or node.Parent~=nil then
+pcall(self._Apply,self,node)
+for _,child in ipairs(node:GetChildren()) do table.insert(stack,child) end
+end
+self:_Checkpoint()
+end
+end
+if version~=self._version then continue end
+end
+if self._mode=="Normal" then table.clear(self._pending);table.clear(self._pendingSet) end
+if self._rebuild then continue end
+local pending=self._pending
+self._pending={};self._pendingSet={}
+for _,node in ipairs(pending) do
+if self._rebuild or self._destroyed then break end
+-- An instance already touched in this generation must not be darkened twice.
+pcall(self._Apply,self,node)
+-- Humanoids can arrive after their avatar's parts. Revisit that subtree once
+-- classification is known, restoring anything that was tentatively treated as map.
+if node:IsA("Humanoid") or node:IsA("AnimationController") then
+local model=node.Parent
+if model then
+local stack=model:GetChildren()
+while #stack>0 and not self._rebuild and not self._destroyed do
+local child=table.remove(stack);pcall(self._Apply,self,child)
+for _,descendant in ipairs(child:GetChildren()) do table.insert(stack,descendant) end
+self:_Checkpoint()
+end
+end
+end
+self:_Checkpoint()
+end
+if not self._rebuild and #self._pending==0 then break end
+end
+self._running=false
+self._worker=nil
+end)
+end
+function Modes:SetMode(mode)
+if self._destroyed then return end
+local allowed={Normal=true,["Blurry Textures"]=true,["Dark Textures"]=true,["No Textures"]=true,["FPS Booster"]=true}
+mode=allowed[mode] and mode or "Normal"
+if mode==self._mode then return end
+self:_CancelWorker()
+table.clear(self._pending);table.clear(self._pendingSet)
+self._mode=mode;self._version+=1;self._rebuild=true
+if self._connection then self._connection:Disconnect();self._connection=nil end
+if self._effectConnection then self._effectConnection:Disconnect();self._effectConnection=nil end
+if self._removedConnection then self._removedConnection:Disconnect();self._removedConnection=nil end
+self:_DisconnectEffects()
+if mode~="Normal" then
+self._removedConnection=self._root.DescendantRemoving:Connect(function(node)
+if self._invalidateProtection and (node:IsA("Humanoid") or node:IsA("AnimationController")) then self._invalidateProtection() end
+if not self._writing then
+local watches=self._effectWatches[node]
+if watches then for _,connection in ipairs(watches) do connection:Disconnect() end;self._effectWatches[node]=nil end
+self:_RestoreOne(node)
+end
+end)
+self._connection=self._root.DescendantAdded:Connect(function(node)
+if self._invalidateProtection and (node:IsA("Humanoid") or node:IsA("AnimationController")) then self._invalidateProtection() end
+if self._pendingSet[node] or not self:_ShouldQueue(node) then return end
+self._pendingSet[node]=true;table.insert(self._pending,node);self:_StartWorker()
+end)
+end
+if mode=="FPS Booster" and self._effectsRoot then
+self._effectConnection=self._effectsRoot.DescendantAdded:Connect(function(node)
+if self._pendingSet[node] or not self:_ShouldQueue(node) then return end
+self._pendingSet[node]=true;table.insert(self._pending,node);self:_StartWorker()
+end)
+end
+self:_StartWorker()
+end
+function Modes:Destroy()
+if self._destroyed then return end
+self._destroyed=true
+if self._connection then self._connection:Disconnect();self._connection=nil end
+if self._effectConnection then self._effectConnection:Disconnect();self._effectConnection=nil end
+if self._removedConnection then self._removedConnection:Disconnect();self._removedConnection=nil end
+self:_DisconnectEffects()
+if self._worker then pcall(task.cancel,self._worker);self._worker=nil end
+self:_Restore(false)
+table.clear(self._pending);table.clear(self._pendingSet)
+end
+K.TextureModes=Modes
+end
+
+-- Lazily populated Humanoid index: KillAura no longer scans the entire workspace per shot.
+do
+local Index={}
+Index.__index=Index
+function Index.new(root)
+local self=setmetatable({_root=root,_humanoids=setmetatable({},{__mode="k"}),_destroyed=false},Index)
+self._added=root.DescendantAdded:Connect(function(node)if node:IsA("Humanoid")then self._humanoids[node]=true end end)
+self._removed=root.DescendantRemoving:Connect(function(node)self._humanoids[node]=nil end)
+self._worker=task.defer(function()
+local stack={root};local count=0;local started=os.clock()
+while #stack>0 and not self._destroyed do
+local node=table.remove(stack)
+if node==root or node.Parent~=nil then
+if node:IsA("Humanoid")then self._humanoids[node]=true end
+for _,child in ipairs(node:GetChildren())do table.insert(stack,child)end
+end
+count+=1
+if count>=100 or os.clock()-started>=0.0015 then count=0;task.wait();started=os.clock()end
+end
+self._worker=nil
+end)
+return self
+end
+function Index:GetHumanoids()return self._humanoids end
+function Index:Destroy()
+if self._destroyed then return end
+self._destroyed=true
+self._added:Disconnect();self._removed:Disconnect()
+if self._worker then pcall(task.cancel,self._worker);self._worker=nil end
+table.clear(self._humanoids)
+end
+K.NpcIndex=Index
+end
+
 local Signal = {}
 Signal.__index = Signal
 function Signal.new() return setmetatable({ _handlers = {} }, Signal) end
@@ -15926,7 +16640,7 @@ return
 end
 flag19 = v86[34]
 v134:Clean()
-v134:Add(task.defer(function()
+v134:Add(task.delay(0.75, function()
 flag19 = false
 if stateData == nil or not stateData.AutoSave then
 return
@@ -16890,7 +17604,7 @@ BindInvisible = false,
 },
 SwitchDelay = v86[186],
 ReactionTime = v86[186],
-Mode = { Type = "Linear", Speed = 0.1, Stickiness = 100, Shake = 6 },
+Mode = { Type = "Linear", Speed = 0.1, Stickiness = 100, Shake = 6, LegitSpeed = 0.25 },
 }
 local fov = { Radius = 150 }
 local circle = {
@@ -17205,7 +17919,7 @@ Labels = { WithinFov = "Within FOV" },
 },
 TargetHitboxes = { Kind = "Stateful", Classes = fn36() },
 RandomHitboxPercentages = { Options = { Head = v86[160] }, Labels = { Head = "Head %" } },
-Extension = { TargetMonsters = false },
+Extension = { TargetMonsters = false, ShootHold = false },
 }
 return {
 BuildSpec = tbl18,
@@ -17461,7 +18175,7 @@ Labels = { NotReloading = "Not Reloading", ScopedIn = "Scoped In" },
 },
 TargetConditions = { Options = { Vulnerable = true, NotDeflecting = true, NotShielded = true }, Labels = {} },
 TargetHitboxes = { Kind = "Stateful", Classes = fn36() },
-Extension = { ReactionTime = 0, ReleaseTime = 0, MobileShootButton = false, TargetMonsters = false },
+Extension = { ReactionTime = 0, ReleaseTime = 0, MobileShootButton = false, TargetMonsters = false, SniperScopeCheck = false },
 }
 return {
 BuildSpec = tbl18,
@@ -17689,7 +18403,7 @@ return bj.c
 end
 end
 do
-local function fn35() tbl17 .a9();return{ItemModifiers={NoMotion=false,NoCameraShake=false,NoCameraSway=false,NoShootAnimation=false,NoSprintAnimation=false,NoEquipAnimation=false,NoReloadAnimation=false,NoSpread=false,AimCooldown={Enabled=false,Percentage=50},Recoil={Enabled=false,Percentage=75},FireCooldown={Enabled=false,Percentage=25},AimSpeed={Enabled=false,Percentage=300},MeleeCooldown={Enabled=false,Percentage=25},DashCooldown={Enabled=false,Percentage=25},ExtendMeleeRange={Enabled=false,Range=10},AutomaticWeapon=false,InfiniteDoubleJumps=false,AlwaysBackstab=false,CounterStab={Enabled=false,Range=12},GrenadeFuse={Enabled=false,ExplodeOn="Impact",RemoveFuse=false}},BulletTracers={Enabled=false,Color=Color3.fromRGB(120,220,255),Width=0.06,Lifetime=0.6,FadeTime=0.35,Style="Beam",TextureLength=4,TextureSpeed=1,Emission=1,Glow=1,Expand=true,ExpandSpeed=18,ExpandDamper=0.7},ViewModelOffset={Enabled=false,X=0,Y=0,Z=0,Pitch=0,Yaw=0,Roll=0},Chams={Character={Enabled=false,Material="Ghost",Color=Color3.fromRGB(255,255,255),Transparency=0,StripTextures=false},Arms={Enabled=false,Material="Ghost",Color=Color3.fromRGB(255,255,255),Transparency=0,StripTextures=true},Item={Enabled=false,Material="Ghost",Color=Color3.fromRGB(255,255,255),Transparency=0,StripTextures=false}},ViewModelHighlight={Arms={Enabled=false,AlwaysOnTop=false,FillColor=Color3.fromRGB(255,255,255),FillTransparency=0.5,OutlineColor=Color3.fromRGB(255,255,255),OutlineTransparency=0},Item={Enabled=false,AlwaysOnTop=false,FillColor=Color3.fromRGB(255,255,255),FillTransparency=0.5,OutlineColor=Color3.fromRGB(255,255,255),OutlineTransparency=0}},ViewModelWireframe={Arms={Enabled=false,Color=Color3.fromRGB(255,255,255),Width=0.0025},Item={Enabled=false,Color=Color3.fromRGB(255,255,255),Width=0.0025}},PlayerHit={Enabled=false,Sound={Enabled=false,DisableGameSound=false,HeadName=nil,BodyName=nil,HeadVolume=1,HeadPitch=1,BodyVolume=1,BodyPitch=1},Notification={Enabled=false,Text="Hit %DNAME% (%NAME%) for %DMG% in %PART%"},Chams={Enabled=false,Color=Color3.fromRGB(255,0,0),Transparency=0,Duration=0.8,Material="Ghost"},HitFlash={Enabled=false,Color=Color3.fromRGB(90,170,255),Duration=1.35}},PlayerElimination={Enabled=false,Sound={Enabled=false,Name=nil,Volume=1,Pitch=1},Notification={Enabled=false,Text="Eliminated %DNAME% (%NAME%)"},Chams={Enabled=false,Color=Color3.fromRGB(255,0,0),Transparency=0,Duration=0.8,Material="Ghost"},KillFlash={Enabled=false,Color=Color3.fromRGB(90,170,255),Duration=1.35}}};end
+local function fn35() tbl17 .a9();return{ItemModifiers={FastReload=false,NoMotion=false,NoCameraShake=false,NoCameraSway=false,NoShootAnimation=false,NoSprintAnimation=false,NoEquipAnimation=false,NoReloadAnimation=false,NoSpread=false,AimCooldown={Enabled=false,Percentage=50},Recoil={Enabled=false,Percentage=75},FireCooldown={Enabled=false,Percentage=25},AimSpeed={Enabled=false,Percentage=300},MeleeCooldown={Enabled=false,Percentage=25},DashCooldown={Enabled=false,Percentage=25},ExtendMeleeRange={Enabled=false,Range=10},AutomaticWeapon=false,InfiniteDoubleJumps=false,AlwaysBackstab=false,CounterStab={Enabled=false,Range=12},GrenadeFuse={Enabled=false,ExplodeOn="Impact",RemoveFuse=false}},BulletTracers={Enabled=false,Color=Color3.fromRGB(120,220,255),Width=0.06,Lifetime=0.6,FadeTime=0.35,Style="Beam",TextureLength=4,TextureSpeed=1,Emission=1,Glow=1,Expand=true,ExpandSpeed=18,ExpandDamper=0.7},ViewModelOffset={Enabled=false,X=0,Y=0,Z=0,Pitch=0,Yaw=0,Roll=0},Chams={Character={Enabled=false,Material="Ghost",Color=Color3.fromRGB(255,255,255),Transparency=0,StripTextures=false},Arms={Enabled=false,Material="Ghost",Color=Color3.fromRGB(255,255,255),Transparency=0,StripTextures=true},Item={Enabled=false,Material="Ghost",Color=Color3.fromRGB(255,255,255),Transparency=0,StripTextures=false}},ViewModelHighlight={Arms={Enabled=false,AlwaysOnTop=false,FillColor=Color3.fromRGB(255,255,255),FillTransparency=0.5,OutlineColor=Color3.fromRGB(255,255,255),OutlineTransparency=0},Item={Enabled=false,AlwaysOnTop=false,FillColor=Color3.fromRGB(255,255,255),FillTransparency=0.5,OutlineColor=Color3.fromRGB(255,255,255),OutlineTransparency=0}},ViewModelWireframe={Arms={Enabled=false,Color=Color3.fromRGB(255,255,255),Width=0.0025},Item={Enabled=false,Color=Color3.fromRGB(255,255,255),Width=0.0025}},PlayerHit={Enabled=false,Sound={Enabled=false,DisableGameSound=false,HeadName=nil,BodyName=nil,HeadVolume=1,HeadPitch=1,BodyVolume=1,BodyPitch=1},Notification={Enabled=false,Text="Hit %DNAME% (%NAME%) for %DMG% in %PART%"},Chams={Enabled=false,Color=Color3.fromRGB(255,0,0),Transparency=0,Duration=0.8,Material="Ghost"},HitFlash={Enabled=false,Color=Color3.fromRGB(90,170,255),Duration=1.35}},PlayerElimination={Enabled=false,Sound={Enabled=false,Name=nil,Volume=1,Pitch=1},Notification={Enabled=false,Text="Eliminated %DNAME% (%NAME%)"},Chams={Enabled=false,Color=Color3.fromRGB(255,0,0),Transparency=0,Duration=0.8,Material="Ghost"},KillFlash={Enabled=false,Color=Color3.fromRGB(90,170,255),Duration=1.35}}};end
 tbl17.bk = function()
 local bk = tbl17.cache.bk
 if not bk then
@@ -18348,18 +19062,21 @@ end
 end
 end)
 end
+local npcTargetIndex
+K.onUnload(function()if npcTargetIndex then npcTargetIndex:Destroy();npcTargetIndex=nil end end)
 local function getNpcTargets()
+if not npcTargetIndex then npcTargetIndex=K.NpcIndex.new(Workspace) end
 local myCharacter = localPlayer.Character
 local myRoot = myCharacter and myCharacter:FindFirstChild("HumanoidRootPart")
 if not myRoot then
 return {}
 end
 local targets = {}
-for _, model in ipairs(Workspace:GetDescendants()) do
-if model:IsA("Model") and model ~= myCharacter then
+for npcHumanoid in pairs(npcTargetIndex:GetHumanoids()) do
+local model=npcHumanoid.Parent
+if model and model:IsA("Model") and model ~= myCharacter and model:IsDescendantOf(Workspace) then
 local npcRoot = model:FindFirstChild("HumanoidRootPart")
 local npcHead = model:FindFirstChild("Head")
-local npcHumanoid = model:FindFirstChildWhichIsA("Humanoid")
 local isValidNpc = npcRoot and npcHead and npcHumanoid and npcHumanoid.Health > 0
 if isValidNpc and Players:GetPlayerFromCharacter(model) == nil then
 local distance = (myRoot.Position - npcRoot.Position).Magnitude
@@ -18714,7 +19431,7 @@ return ctr.c
 end
 end
 do
-local function fn35() tbl17 .a9();return{ItemModifiers={NoMotion=false,NoCameraShake=false,NoCameraSway=false,NoShootAnimation=false,NoSprintAnimation=false,NoEquipAnimation=false,NoReloadAnimation=false,NoSpread=false,AimCooldown={Enabled=false,Percentage=50},Recoil={Enabled=false,Percentage=75},FireCooldown={Enabled=false,Percentage=25},AimSpeed={Enabled=false,Percentage=300},MeleeCooldown={Enabled=false,Percentage=25},DashCooldown={Enabled=false,Percentage=25},ExtendMeleeRange={Enabled=false,Range=10},InfiniteDoubleJumps=false,AlwaysBackstab=false,FastShoot=false,FastProjectile=false,FullAuto=false,FireRate={Enabled=false,Percentage=100},GrenadeFuse={Enabled=false,ExplodeOn="Impact",RemoveFuse=false}},BulletTracers={Enabled=false,Color=Color3.fromRGB(120,220,255),Width=0.06,Lifetime=0.6,FadeTime=0.35,Style="Beam",TextureLength=4,TextureSpeed=1,Emission=1,Glow=1,Expand=true,ExpandSpeed=18,ExpandDamper=0.7},ViewModelOffset={Enabled=false,X=0,Y=0,Z=0,Pitch=0,Yaw=0,Roll=0},Chams={Character={Enabled=false,Material="Ghost",Color=Color3.fromRGB(255,255,255),Transparency=0,StripTextures=false},Arms={Enabled=false,Material="Ghost",Color=Color3.fromRGB(255,255,255),Transparency=0,StripTextures=true},Item={Enabled=false,Material="Ghost",Color=Color3.fromRGB(255,255,255),Transparency=0,StripTextures=false}},ViewModelHighlight={Arms={Enabled=false,AlwaysOnTop=false,FillColor=Color3.fromRGB(255,255,255),FillTransparency=0.5,OutlineColor=Color3.fromRGB(255,255,255),OutlineTransparency=0},Item={Enabled=false,AlwaysOnTop=false,FillColor=Color3.fromRGB(255,255,255),FillTransparency=0.5,OutlineColor=Color3.fromRGB(255,255,255),OutlineTransparency=0}},ViewModelWireframe={Arms={Enabled=false,Color=Color3.fromRGB(255,255,255),Width=0.0025},Item={Enabled=false,Color=Color3.fromRGB(255,255,255),Width=0.0025}},PlayerHit={Enabled=false,Sound={Enabled=false,DisableGameSound=false,HeadName=nil,BodyName=nil,HeadVolume=1,HeadPitch=1,BodyVolume=1,BodyPitch=1},Notification={Enabled=false,Text="Hit %DNAME% (%NAME%) for %DMG% in %PART%"},Chams={Enabled=false,Color=Color3.fromRGB(255,0,0),Transparency=0,Duration=0.8,Material="Ghost"},HitFlash={Enabled=false,Color=Color3.fromRGB(90,170,255),Duration=1.35}},PlayerElimination={Enabled=false,Sound={Enabled=false,Name=nil,Volume=1,Pitch=1},Notification={Enabled=false,Text="Eliminated %DNAME% (%NAME%)"},Chams={Enabled=false,Color=Color3.fromRGB(255,0,0),Transparency=0,Duration=0.8,Material="Ghost"},KillFlash={Enabled=false,Color=Color3.fromRGB(90,170,255),Duration=1.35}}};end
+local function fn35() tbl17 .a9();return{ItemModifiers={FastReload=false,NoMotion=false,NoCameraShake=false,NoCameraSway=false,NoShootAnimation=false,NoSprintAnimation=false,NoEquipAnimation=false,NoReloadAnimation=false,NoSpread=false,AimCooldown={Enabled=false,Percentage=50},Recoil={Enabled=false,Percentage=75},FireCooldown={Enabled=false,Percentage=25},AimSpeed={Enabled=false,Percentage=300},MeleeCooldown={Enabled=false,Percentage=25},DashCooldown={Enabled=false,Percentage=25},ExtendMeleeRange={Enabled=false,Range=10},InfiniteDoubleJumps=false,AlwaysBackstab=false,FastShoot=false,FastProjectile=false,FullAuto=false,FireRate={Enabled=false,Percentage=100},GrenadeFuse={Enabled=false,ExplodeOn="Impact",RemoveFuse=false}},BulletTracers={Enabled=false,Color=Color3.fromRGB(120,220,255),Width=0.06,Lifetime=0.6,FadeTime=0.35,Style="Beam",TextureLength=4,TextureSpeed=1,Emission=1,Glow=1,Expand=true,ExpandSpeed=18,ExpandDamper=0.7},ViewModelOffset={Enabled=false,X=0,Y=0,Z=0,Pitch=0,Yaw=0,Roll=0},Chams={Character={Enabled=false,Material="Ghost",Color=Color3.fromRGB(255,255,255),Transparency=0,StripTextures=false},Arms={Enabled=false,Material="Ghost",Color=Color3.fromRGB(255,255,255),Transparency=0,StripTextures=true},Item={Enabled=false,Material="Ghost",Color=Color3.fromRGB(255,255,255),Transparency=0,StripTextures=false}},ViewModelHighlight={Arms={Enabled=false,AlwaysOnTop=false,FillColor=Color3.fromRGB(255,255,255),FillTransparency=0.5,OutlineColor=Color3.fromRGB(255,255,255),OutlineTransparency=0},Item={Enabled=false,AlwaysOnTop=false,FillColor=Color3.fromRGB(255,255,255),FillTransparency=0.5,OutlineColor=Color3.fromRGB(255,255,255),OutlineTransparency=0}},ViewModelWireframe={Arms={Enabled=false,Color=Color3.fromRGB(255,255,255),Width=0.0025},Item={Enabled=false,Color=Color3.fromRGB(255,255,255),Width=0.0025}},PlayerHit={Enabled=false,Sound={Enabled=false,DisableGameSound=false,HeadName=nil,BodyName=nil,HeadVolume=1,HeadPitch=1,BodyVolume=1,BodyPitch=1},Notification={Enabled=false,Text="Hit %DNAME% (%NAME%) for %DMG% in %PART%"},Chams={Enabled=false,Color=Color3.fromRGB(255,0,0),Transparency=0,Duration=0.8,Material="Ghost"},HitFlash={Enabled=false,Color=Color3.fromRGB(90,170,255),Duration=1.35}},PlayerElimination={Enabled=false,Sound={Enabled=false,Name=nil,Volume=1,Pitch=1},Notification={Enabled=false,Text="Eliminated %DNAME% (%NAME%)"},Chams={Enabled=false,Color=Color3.fromRGB(255,0,0),Transparency=0,Duration=0.8,Material="Ghost"},KillFlash={Enabled=false,Color=Color3.fromRGB(90,170,255),Duration=1.35}}};end
 tbl17.bk = function()
 local bk = tbl17.cache.bk
 if not bk then
@@ -20319,7 +21036,7 @@ return c.c
 end
 end
 do
-local function fn35() tbl17 .ba();return{Lighting={Enabled=false,Ambient={Enabled=false,Indoor=Color3.new(0.231373,0.796078,1),Outdoor=Color3.new(0.003922,0.4,0.545098)},ClockTime={Enabled=false,Value=12},Brightness={Enabled=false,Value=2},ColorShift={Enabled=false,Top=Color3.fromRGB(100,160,255),Bottom=Color3.fromRGB(20,40,90)},EnvironmentDiffuseScale={Enabled=false,Value=0},EnvironmentSpecularScale={Enabled=false,Value=0},ExposureCompensation={Enabled=false,Value=0},Fog={Enabled=false,Color=Color3.fromRGB(192,192,192),Start=0,End=100000},GeographicLatitude={Enabled=false,Value=41.733},DisableGlobalShadows=false,ShadowSoftness={Enabled=false,Value=0.5},LightingStyle={Enabled=false,Value="Realistic"},ShadowColor={Enabled=false,Value=Color3.new(0.7,0.7,0.72)},PrioritizeLightingQuality=false},Skybox={Enabled=false,Preset=""},Bloom={Enabled=false,Intensity=0.4,Size=24,Threshold=0.95},ColorCorrection={Enabled=false,TintColor=Color3.new(1,1,1),Saturation=0,Brightness=0,Contrast=0},ColorGrading={Enabled=false,TonemapperPreset="Default"},DepthOfField={Enabled=false,FarIntensity=0.75,FocusDistance=0.05,InFocusRadius=10,NearIntensity=0.75},SunRays={Enabled=false,Intensity=0.25,Spread=1},Atmosphere={Enabled=false,Color=Color3.new(0.7843,0.6667,0.4235),Decay=Color3.new(0.3608,0.2353,0.0549),Density=0.395,Offset=0,Glare=0,Haze=0},MotionBlur={Enabled=false,Intensity=10,Sensitivity=1},Weather={Enabled=false,Preset="Snow",Intensity=1,Rate=1,Height=45,Color=Color3.fromRGB(255,255,255),Lightning={Enabled=false,Color=ColorSequence.new(Color3.fromRGB(214,230,255)),Interval=2,Distance=80,Height=220,Thickness=4,Jaggedness=7,Branches=12,Flash=8,Sparks={Enabled=true,Color=ColorSequence.new(Color3.fromRGB(238,246,255)),Count=18,Thickness=2.2,Distance=22,Speed=22,Jaggedness=4},Explosion={Enabled=true,Size=0.45,Bolts=14,Color=ColorSequence.new(Color3.fromRGB(150,200,255))},Sound={Enabled=true,Volume=1,Delay=true,SoundId=""}},Wind={Strength=0,Angle=0},Speed=1,Glow=0.6,Size=1,Spread=25},Ambience={Enabled=false,Sound="",CustomSound="",Volume=1},GothTex={Enabled=false,Target="Map",Id="",Material="None",Plain=false,Thumb=false,Blur=false},GothSky={Enabled=false,Src="",Thumb=false}};end
+local function fn35() tbl17 .ba();return{Lighting={Enabled=false,Ambient={Enabled=false,Indoor=Color3.new(0.231373,0.796078,1),Outdoor=Color3.new(0.003922,0.4,0.545098)},ClockTime={Enabled=false,Value=12},Brightness={Enabled=false,Value=2},ColorShift={Enabled=false,Top=Color3.fromRGB(100,160,255),Bottom=Color3.fromRGB(20,40,90)},EnvironmentDiffuseScale={Enabled=false,Value=0},EnvironmentSpecularScale={Enabled=false,Value=0},ExposureCompensation={Enabled=false,Value=0},Fog={Enabled=false,Color=Color3.fromRGB(192,192,192),Start=0,End=100000},GeographicLatitude={Enabled=false,Value=41.733},DisableGlobalShadows=false,ShadowSoftness={Enabled=false,Value=0.5},LightingStyle={Enabled=false,Value="Realistic"},ShadowColor={Enabled=false,Value=Color3.new(0.7,0.7,0.72)},PrioritizeLightingQuality=false},Skybox={Enabled=false,Preset=""},Bloom={Enabled=false,Intensity=0.4,Size=24,Threshold=0.95},ColorCorrection={Enabled=false,TintColor=Color3.new(1,1,1),Saturation=0,Brightness=0,Contrast=0},ColorGrading={Enabled=false,TonemapperPreset="Default"},DepthOfField={Enabled=false,FarIntensity=0.75,FocusDistance=0.05,InFocusRadius=10,NearIntensity=0.75},SunRays={Enabled=false,Intensity=0.25,Spread=1},Atmosphere={Enabled=false,Color=Color3.new(0.7843,0.6667,0.4235),Decay=Color3.new(0.3608,0.2353,0.0549),Density=0.395,Offset=0,Glare=0,Haze=0},MotionBlur={Enabled=false,Intensity=10,Sensitivity=1},Weather={Enabled=false,Preset="Snow",Intensity=1,Rate=1,Height=45,Color=Color3.fromRGB(255,255,255),Lightning={Enabled=false,Color=ColorSequence.new(Color3.fromRGB(214,230,255)),Interval=2,Distance=80,Height=220,Thickness=4,Jaggedness=7,Branches=12,Flash=8,Sparks={Enabled=true,Color=ColorSequence.new(Color3.fromRGB(238,246,255)),Count=18,Thickness=2.2,Distance=22,Speed=22,Jaggedness=4},Explosion={Enabled=true,Size=0.45,Bolts=14,Color=ColorSequence.new(Color3.fromRGB(150,200,255))},Sound={Enabled=true,Volume=1,Delay=true,SoundId=""}},Wind={Strength=0,Angle=0},Speed=1,Glow=0.6,Size=1,Spread=25},Ambience={Enabled=false,Sound="",CustomSound="",Volume=1},GothTex={Enabled=false,Target="Map",Id="",Material="None",Plain=false,Thumb=false,Blur=false,Mode=""},GothSky={Enabled=false,Src="",Thumb=false}};end
 tbl17.bl = function()
 local bl = tbl17.cache.bl
 if not bl then
@@ -22835,172 +23552,28 @@ arg:_Revert()
 end
 end
 index2._Load = function(arg)
-if arg._restore ~= nil then
-return
-end
-local GuiNameSpoofer = v115.new("player_spoofer.GuiNameSpoofer")
-local tbl18 = {}
-local tbl19 = {}
-local playerIdentities = arg._playerIdentities
-local function fn36()
-table.clear(tbl19)
-for _, _p in ipairs(game:GetService("Players"):GetPlayers()) do
-table.insert(tbl19, { Player = _p, Kind = "Name", Name = _p.Name })
-table.insert(tbl19, { Player = _p, Kind = "DisplayName", Name = _p.DisplayName })
-end
-end
-local function fn37(I,W)if W=="Name"then return playerIdentities :GetPresented(I);end;return playerIdentities :GetPresentedDisplay(I);end
-local function fn38(l,I,W)local N,P,a={},1,0;while true do local e,c=l:find(I,P,true);if e==nil or c==nil then break;end;if P<e then table.insert(N,l:sub(P,e-1));end;table.insert(N,W);a+=1;P=c+1;end;if a==0 then return l,0;end;if P<=#l then table.insert(N,l:sub(P));end;return table.concat(N),a;end
-local function _fn39(I)local W={};local N=I;for _, P in ipairs(tbl19) do local _r= fn37 (P.Player,P.Kind);local a,e= fn38 (N,P.Name,_r);if e>0 then W[P.Player]=true;N=a;end;end;return W,N;end
-local _fn42, fn43
-local function fn40(label)
-if label == nil then return end
-pcall(function()
-local N = tbl18[label]
-if N == nil then
-fn43(label)
-return
-end
-local _orig = (N.Tracked and N.Tracked.OriginalText) or label.Text
-_fn42(label, false)
-label.Text = _orig
-fn43(label)
-end)
-end
-local function fn41(label, tracked)
-if tracked ~= nil and tracked.OriginalText ~= nil and tracked.SpoofedText ~= tracked.OriginalText and label.Text == tracked.SpoofedText then
-label.Text = tracked.OriginalText
-end
-end
-_fn42 = function(I,W)local N= tbl18 [I];if N==nil then return;end; tbl18 [I]=nil;if N.TextChangedConnection~=nil then N.TextChangedConnection:Disconnect();end;if N.DestroyingConnection~=nil then N.DestroyingConnection:Disconnect();end;if W and N.Tracked~=nil then fn41 (I,N.Tracked);end;end
-fn43 = function(label)
-_fn42(label, false)
-local _affected, _newText = _fn39(label.Text)
-local _entry = { Tracked = { PlayerSet = _affected, OriginalText = label.Text, SpoofedText = _newText } }
-if _newText ~= label.Text then
-label.Text = _newText
-end
-_entry.TextChangedConnection = label:GetPropertyChangedSignal("Text"):Connect(function()
-if label.Text == _entry.Tracked.SpoofedText then return end
-fn43(label)
-end)
-_entry.DestroyingConnection = label.Destroying:Connect(function()
-_fn42(label, false)
-end)
-tbl18[label] = _entry
-end
-fn36()
-local _roots = {}
-v116(GuiNameSpoofer, function(arg2, arg3)
-table.insert(_roots, arg2)
-for _, v118 in arg2:QueryDescendants("TextLabel,TextButton") do
-fn43(v118)
-end
-arg3:Connect(arg2.DescendantAdded, function(arg4)
-if arg4:IsA("TextLabel") or arg4:IsA("TextButton") then
-fn43(arg4)
-end
-pcall(function()
-for _, _d in ipairs(arg4:GetDescendants()) do
-if _d:IsA("TextLabel") or _d:IsA("TextButton") then
-fn43(_d)
-end
-end
-end)
-end)
-end)
-local _ppg = game:GetService("Players").LocalPlayer:FindFirstChild("PlayerGui")
-if _ppg ~= nil then
-GuiNameSpoofer:Connect(_ppg.DescendantAdded, function(arg4)
-if arg4:IsA("TextLabel") or arg4:IsA("TextButton") then
-fn43(arg4)
-end
-pcall(function()
-for _, _d in ipairs(arg4:GetDescendants()) do
-if _d:IsA("TextLabel") or _d:IsA("TextButton") then
-fn43(_d)
-end
-end
-end)
-end)
-end
-local _cg = game:GetService("CoreGui")
-GuiNameSpoofer:Connect(_cg.DescendantAdded, function(arg4)
-if arg4:IsA("TextLabel") or arg4:IsA("TextButton") then
-fn43(arg4)
-end
-pcall(function()
-for _, _d in ipairs(arg4:GetDescendants()) do
-if _d:IsA("TextLabel") or _d:IsA("TextButton") then
-fn43(_d)
-end
-end
-end)
-end)
-local function _rescanAll()
-for _, _r in ipairs(_roots) do
-pcall(function()
-for _, _l in ipairs(_r:QueryDescendants("TextLabel,TextButton")) do
-fn43(_l)
-end
-end)
-end
-if _ppg ~= nil then
-pcall(function()
-for _, _l in ipairs(_ppg:QueryDescendants("TextLabel,TextButton")) do
-fn43(_l)
-end
-end)
-end
-pcall(function()
-for _, _l in ipairs(_cg:QueryDescendants("TextLabel,TextButton")) do
-fn43(_l)
-end
-end)
-end
-GuiNameSpoofer:Connect(playerIdentities.IdentityRegistered, function()
-fn36()
-_rescanAll()
-for k in tbl18, nil, nil do
-fn40(k)
-end
-end)
-GuiNameSpoofer:Connect(playerIdentities.IdentityChanged, function(arg2)
-_rescanAll()
-for k, v118 in tbl18, nil, nil do
-if v118.Tracked ~= nil and v118.Tracked.PlayerSet[arg2] then
-fn40(k)
-end
-end
-end)
-GuiNameSpoofer:Connect(playerIdentities.IdentityRemoved, function(arg2)
-fn36()
-_rescanAll()
-for k, v118 in tbl18, nil, nil do
-if v118.Tracked ~= nil and v118.Tracked.PlayerSet[arg2] then
-fn40(k)
-end
-end
-end)
-arg._restore = { Trove = GuiNameSpoofer, WatchEntryByTextObject = tbl18, Candidates = tbl19 }
+if arg._restore ~= nil then return end
+local GuiNameSpoofer=v115.new("player_spoofer.GuiNameSpoofer")
+local controller=K.BudgetedGuiNames.new(arg._playerIdentities,_v117)
+arg._restore={Trove=GuiNameSpoofer,Controller=controller}
+GuiNameSpoofer:Add(controller)
+local function refresh()controller:Invalidate()end
+GuiNameSpoofer:Connect(arg._playerIdentities.IdentityRegistered,refresh)
+GuiNameSpoofer:Connect(arg._playerIdentities.IdentityChanged,refresh)
+GuiNameSpoofer:Connect(arg._playerIdentities.IdentityRemoved,refresh)
+-- Discover each root incrementally. Overlapping roots share one label record,
+-- one Text listener and one Destroying listener; no identity callback rescans it.
+v116(GuiNameSpoofer,function(root,owner)controller:AddRoot(root,owner)end)
+local localPlayer=_v117.LocalPlayer
+local playerGui=localPlayer and localPlayer:FindFirstChild("PlayerGui")
+if playerGui then controller:AddRoot(playerGui,GuiNameSpoofer) end
+controller:AddRoot(game:GetService("CoreGui"),GuiNameSpoofer)
 end
 index2._Revert = function(arg)
-local restore = arg._restore
-if restore == nil then
-return
-end
-arg._restore = nil
+local restore=arg._restore
+if not restore then return end
+arg._restore=nil
 restore.Trove:Destroy()
-for k, v118 in restore.WatchEntryByTextObject, nil, nil do
-v118.TextChangedConnection:Disconnect()
-v118.DestroyingConnection:Disconnect()
-local tracked = v118.Tracked
-if tracked ~= nil and tracked.SpoofedText ~= tracked.OriginalText and k.Text == tracked.SpoofedText then
-k.Text = tracked.OriginalText
-end
-end
-table.clear(restore.WatchEntryByTextObject)
-table.clear(restore.Candidates)
 end
 index2.Destroy = function(arg)
 arg:_Revert()
@@ -23884,6 +24457,8 @@ end
 end
 _fn39 = function(I,W)local N= tbl18 [I];if N==nil then return;end; tbl18 [I]=nil;N.ImageChangedConnection:Disconnect();N.DestroyingConnection:Disconnect();if W then fn38 (I,N);end;end
 fn40 = function(img)
+local current=tbl18[img]
+if current and img.Image==current.SpoofedImage then return end
 _fn39(img, false)
 local newUrl = _fn36(img.Image, arg._spoofsByUserId)
 if newUrl == nil or newUrl == img.Image then return end
@@ -23911,13 +24486,7 @@ arg3:Connect(arg2.DescendantAdded, function(arg4)
 if arg4:IsA("ImageLabel") or arg4:IsA(v86[121]) then
 fn40(arg4)
 end
-pcall(function()
-for _, _d in ipairs(arg4:GetDescendants()) do
-if _d:IsA("ImageLabel") or _d:IsA(v86[121]) then
-fn40(_d)
-end
-end
-end)
+-- Each descendant receives its own DescendantAdded event.
 end)
 end)
 local _ppg = game:GetService("Players").LocalPlayer:FindFirstChild("PlayerGui")
@@ -23934,13 +24503,7 @@ GuiThumbnailSpoofer:Connect(_ppg.DescendantAdded, function(arg4)
 if arg4:IsA("ImageLabel") or arg4:IsA(v86[121]) then
 fn40(arg4)
 end
-pcall(function()
-for _, _d in ipairs(arg4:GetDescendants()) do
-if _d:IsA("ImageLabel") or _d:IsA(v86[121]) then
-fn40(_d)
-end
-end
-end)
+-- Each descendant receives its own DescendantAdded event.
 end)
 end
 local _cg = game:GetService("CoreGui")
@@ -23949,13 +24512,7 @@ GuiThumbnailSpoofer:Connect(_cg.DescendantAdded, function(arg4)
 if arg4:IsA("ImageLabel") or arg4:IsA("ImageButton") then
 fn40(arg4)
 end
-pcall(function()
-for _, _d in ipairs(arg4:GetDescendants()) do
-if _d:IsA("ImageLabel") or _d:IsA("ImageButton") then
-fn40(_d)
-end
-end
-end)
+-- Each descendant receives its own DescendantAdded event.
 end)
 end
 index2._Revert = function(arg)
@@ -24527,12 +25084,28 @@ end
 local alpha = previous >= 1 and 1 or math.clamp((after - before) / math.max(1e-8, 1 - before), 0, 1)
 self._move(delta.X * alpha, delta.Y * alpha)
 end
+-- Gentle, frame-rate-independent tracking of the currently selected target.
+-- No target retention or extra render/update worker is introduced by this mode.
+index2._LegitLock = function(self, target, dt, speed)
+if target == nil then return end
+local delta = target - self._getAimOrigin()
+if delta.X ~= delta.X or delta.Y ~= delta.Y or math.abs(delta.X) == math.huge or math.abs(delta.Y) == math.huge then return end
+local step = tonumber(dt)
+if not step or step ~= step or step <= 0 or step == math.huge then step = 1 / 60 end
+step = math.min(step, 0.1)
+local rate = tonumber(speed)
+if not rate or rate ~= rate then rate = 0.25 end
+rate = math.clamp(rate, 0.01, 1)
+local response = 2 + (rate - 0.01) / 0.99 * 16
+local alpha = 1 - math.exp(-response * step)
+self._move(delta.X * alpha, delta.Y * alpha)
+end
 index2._Ai = function(I,W,N,P)local a= compute2 (I._getAimOrigin(),W,N,P);if a~=nil then I._move(a.X,a.Y);end;end
 index2._Spring = function(l,I,W,N)local P=l._getAimOrigin();local a=l._spring:Compute(P,I,W,N);if a~=nil then l._move(a.X,a.Y);end;end
 index2._Smoothlock = function(l,I,W,N)local P=l._getAimOrigin();local a=I-P;if a.X~=a.X or a.Y~=a.Y then return;end;local e=(type(W)=="number" and W>0 and W<1)and W or 1/60;local c=math.max(0.01,tonumber(N)or 0.1)*60;local E=1-math.exp(-c*e);l._move(a.X*E,a.Y*E);end
 index2._Shakylock = function(l,I,W,N,S)local P=l._getAimOrigin();local t=os.clock();local m=math.max(0,tonumber(S)or 0);local ox=math.clamp(math.noise(t*7.3,0.5,0.11)*2*m,-m,m);local oy=math.clamp(math.noise(t*6.1,0.9,0.37)*2*m,-m,m);local a=I+Vector2.new(ox,oy)-P;if a.X~=a.X or a.Y~=a.Y then return;end;local e=(type(W)=="number" and W>0 and W<1)and W or 1/60;local c=math.max(0.01,tonumber(N)or 0.1)*60;local E=1-math.exp(-c*e);l._move(a.X*E,a.Y*E);end
 index2._SigmaMouse = function(l,I,W)local N=l._getAimOrigin();local P=l._sigma:Compute(N,I,W);if P~=nil then l._move(P.X,P.Y);end;end
-index2.Apply = function(l,I,W,N,P)if N.Type=="Lock" or N.Type=="Deathlock"then l:_Lock(I);elseif N.Type=="Linear"then l:_Linear(I,N.Speed);elseif N.Type=="EaseIn" or N.Type=="EaseOut"then l:_Ease(I,W,N.Speed,N.Type);elseif N.Type=="AI"then if P then l:_Ai(I,W,N.Speed);else l:_Linear(I,N.Speed);end;elseif N.Type=="Spring"then l:_Spring(I,W,N.Speed);elseif N.Type=="Smoothlock"then l:_Smoothlock(I,W,N.Speed);elseif N.Type=="Shakylock"then l:_Shakylock(I,W,N.Speed,N.Shake);elseif N.Type=="SigmaMouse"then l:_SigmaMouse(I,W);end;end
+index2.Apply = function(l,I,W,N,P)if N.Type=="Lock" or N.Type=="Deathlock"then l:_Lock(I);elseif N.Type=="LegitLock"then l:_LegitLock(I,W,N.LegitSpeed);elseif N.Type=="Linear"then l:_Linear(I,N.Speed);elseif N.Type=="EaseIn" or N.Type=="EaseOut"then l:_Ease(I,W,N.Speed,N.Type);elseif N.Type=="AI"then if P then l:_Ai(I,W,N.Speed);else l:_Linear(I,N.Speed);end;elseif N.Type=="Spring"then l:_Spring(I,W,N.Speed);elseif N.Type=="Smoothlock"then l:_Smoothlock(I,W,N.Speed);elseif N.Type=="Shakylock"then l:_Shakylock(I,W,N.Speed,N.Shake);elseif N.Type=="SigmaMouse"then l:_SigmaMouse(I,W);end;end
 return index2
 end
 tbl17.cf = function()
@@ -26580,8 +27153,9 @@ end
 index2.IsFullyAiming = function(arg)
 local isAiming = v102(arg._data, "IsAiming")
 local aimScopePercent = arg._aimScopePercent
-local currentAimValue = v102(v102(arg.Inner, "ViewModel"), "CurrentAimValue")
-return isAiming and (aimScopePercent == nil or currentAimValue >= aimScopePercent)
+local viewModel = v102(arg.Inner, "ViewModel")
+local currentAimValue = viewModel and tonumber(v102(viewModel, "CurrentAimValue"))
+return isAiming == true and (aimScopePercent == nil or (currentAimValue ~= nil and currentAimValue >= aimScopePercent))
 end
 index2.Reload = function(arg)
 if arg:IsReloading() or arg:GetAmmoReserve() <= 0 or arg:IsMagFull() then
@@ -28725,7 +29299,9 @@ arg._targetAcquisition:Reset()
 v117.release("Aimbot")
 end
 index2._UpdateAim = function(arg, arg2, arg3, arg4)
-if not arg._active or arg3 == nil or v130(arg3, arg4.ActivationConditions) then
+local active = arg._active
+if arg4.ShootHold == true then active = arg4.Enabled == true and K.ShootInput ~= nil and K.ShootInput:IsHeld() end
+if not active or arg3 == nil or v130(arg3, arg4.ActivationConditions) then
 arg:_Reset()
 return
 end
@@ -36136,6 +36712,19 @@ if v123 == nil or v124 == nil then
 return v115.err("ViewModelHook", "upvalue_scan", "ClientItem prototype not found - CreateSpectatorSound marker missing")
 end
 local v125 = v123[v124]
+local encodedData = v116.encode("Data")
+local learnedLevel, learnedIndex
+local function viewModelFrom(v)
+if type(v) ~= "table" then return nil end
+local first = v[1]
+if type(first) == "table" then
+local vm = v102(first, "ViewModel")
+if type(vm) == "table" and type(vm[encodedData]) == "table" then return vm end
+end
+local vm = v102(v, "ViewModel")
+if type(vm) == "table" and type(vm[encodedData]) == "table" then return vm end
+return nil
+end
 v123[v124] = {
 __index = function(_, key) return v125[key] end,
 __newindex = function(arg2, arg3, arg4)
@@ -36145,20 +36734,16 @@ return
 end
 v103(arg2, "Info", arg4)
 setmetatable(arg2, v125)
-local function viewModelFrom(v)
-if type(v) ~= "table" then return nil end
-local first = v[1]
-if type(first) == "table" then
-local vm = v102(first, "ViewModel")
-if type(vm) == "table" and type(vm[v116.encode("Data")]) == "table" then return vm end
-end
-local vm = v102(v, "ViewModel")
-if type(vm) == "table" and type(vm[v116.encode("Data")]) == "table" then return vm end
-return nil
-end
 local viewModel = nil
 do
-local okA, slotA = pcall(debug.getstack, 2, v86[63])
+if learnedLevel then
+local ok, candidate = pcall(debug.getstack, learnedLevel, learnedIndex)
+if ok then viewModel = viewModelFrom(candidate) end
+end
+local okA, slotA
+if viewModel == nil then
+okA, slotA = pcall(debug.getstack, 2, v86[63])
+end
 if okA then viewModel = viewModelFrom(slotA) end
 if viewModel == nil then
 local okB, slotB = pcall(debug.getstack, v86[56], 2)
@@ -36168,9 +36753,12 @@ if viewModel == nil then
 for level = 1, 6 do
 local okS, stack = pcall(debug.getstack, level)
 if okS and type(stack) == "table" then
-for _, v in pairs(stack) do
+for slot, v in pairs(stack) do
 viewModel = viewModelFrom(v)
-if viewModel ~= nil then break end
+if viewModel ~= nil then
+if type(slot)=="number" then learnedLevel,learnedIndex=level,slot end
+break
+end
 end
 end
 if viewModel ~= nil then break end
@@ -36189,7 +36777,7 @@ if player == localPlayer and K.Skins ~= nil and type(v127) == "table" and not K.
 v127 = table.clone(v127)
 v127.Skin = nil
 end
-local v128 = viewModel[v116.encode("Data")]
+local v128 = viewModel[encodedData]
 local flag19 = arg._rankPatchActive and player == localPlayer and (v127 == nil or v127.Charm == nil)
 local v129 = nil
 if flag19 then
@@ -44954,6 +45542,9 @@ index2._Load = function(arg)
 if arg._callRedirect ~= nil then
 return v116.VoidOk
 end
+if not (arg._disabledSprint or arg._disabledShoot or arg._disabledEquip or arg._disabledReload) then
+return v116.VoidOk
+end
 local playAnimation = v102(viewModelAnimator, "PlayAnimation")
 if playAnimation == nil then
 return v116.err("AnimationDisabler", "function_lookup", "Failed to find PlayAnimation")
@@ -44987,13 +45578,7 @@ if not v102(v102(v102(v102(arg2, "ClientViewModel"), "ClientItem"), "ClientFight
 return coroutine.wrap(playAnimation)(arg2, arg3, ...)
 end
 if arg:_ShouldSuppress(arg2, arg3) then
-local v119 = table.pack(...)
-local v120 = fn36
-v119.n = 3 + v119.n - 1
-table.move(v119, 1, v119.n, 3, v119)
-v119[1] = arg2
-v119[2] = arg3
-return v120(table.unpack(v119, 1, v119.n))
+return fn36(arg2, arg3, ...)
 end
 return coroutine.wrap(playAnimation)(arg2, arg3, ...)
 end)
@@ -49619,7 +50204,7 @@ _releaseRemaining = 0,
 }, index2)
 obj._trove:Add(v116:ObserveEnabledKeybind({ "Triggerbot" }, function(active)
 obj._active = active
-if not active then obj._mobileShootIndicator:SetActive(false) end
+if not active then obj:ResetFiringState() end
 end))
 triggerbot:Connect(v115:GetPropertyChangedSignal({ "Triggerbot", "MobileShootButton" }), function(enabled)
 if not enabled then obj._mobileShootIndicator:SetActive(false) end
@@ -49627,30 +50212,91 @@ end)
 triggerbot:Connect(v115:GetPropertyChangedSignal({ "Triggerbot", "TargetMonsters" }), function()
 obj:ResetFiringState()
 end)
-local function fn36(...) end
+local function fn36(gunName)
+local profile = v119.resolveProfile(gunName)
+obj._includedHitboxes = profile.HitboxSet
+obj._targetHitboxes = data.Triggerbot.TargetHitboxes[profile.Class] or data.Triggerbot.TargetHitboxes[v119.DefaultProfile.Class]
+end
 local v124 = nil
 triggerbot:Add(arg:ObserveContext("features.Triggerbot", function(arg4, arg5)
 v124 = arg4
-local function fn37(...) end
+local function fn37() obj:ResetFiringState(); fn36(arg4.ItemBehaviors:GetEquippedGunName()) end
 arg5:Connect(arg4.ItemBehaviors.EquippedItemChanged, fn37)
 fn37()
 end))
 triggerbot:Connect(arg.ContextRemoved, function()
 obj:ResetFiringState()
-obj._includedHitboxes = v119.DefaultProfile.HitboxSet
+v124 = nil
+fn36(nil)
 end)
 triggerbot:Connect(v115:GetPropertyChangedSignal({ "Triggerbot", "TargetHitboxes" }), function()
+obj:ResetFiringState()
 fn36(v124 ~= nil and v124.ItemBehaviors:GetEquippedGunName() or nil)
 end)
 return obj
 end
 index2.Destroy = function(arg)
+arg:ResetFiringState()
 arg._trove:Destroy()
 end
+index2._ReleaseShoot = function(self)
+local fighter = self._shootFighter
+self._shootFighter, self._shootWeapon = nil, nil
+if fighter then pcall(fighter.Input, fighter, "FinishShooting") end
+end
 index2.ResetFiringState = function(arg)
+arg:_ReleaseShoot()
 arg._reactionElapsed = nil
 arg._releaseRemaining = 0
+arg._semiWait = 0
+arg._firingWeapon = nil
 arg._mobileShootIndicator:SetActive(false)
+end
+index2._CanFireWeapon = function(self, weapon)
+if type(weapon.GetAmmo)=="function" and (tonumber(weapon:GetAmmo()) or 0)<=0 then return false end
+if type(weapon.IsReloading)=="function" and weapon:IsReloading() then return false end
+if type(weapon.IsOnShootCooldown)=="function" and weapon:IsOnShootCooldown() then return false end
+if type(weapon.GetEquipTimeRemaining)=="function" and weapon:GetEquipTimeRemaining()>0 then return false end
+return true
+end
+index2._DriveFire = function(self, inner, weapon, wantFire, dt, visual)
+local continuous = K.IsContinuousWeapon(weapon)
+if not wantFire then
+self:_ReleaseShoot()
+if visual then self._mobileShootIndicator:SetFiring(false,weapon) end
+return
+end
+if not self:_CanFireWeapon(weapon) then
+-- Automatic weapons can keep their fire state during the normal between-shot cooldown,
+-- but reloading/empty/scope/activation failures are handled before this function.
+if not continuous then self:_ReleaseShoot() end
+if visual then self._mobileShootIndicator:SetFiring(continuous and self._shootFighter~=nil,weapon) end
+return
+end
+if continuous then
+self._shootFighter,self._shootWeapon=inner.FighterState,weapon
+inner.FighterState:Input("StartShooting")
+if visual then self._mobileShootIndicator:SetFiring(true,weapon) end
+elseif (self._semiWait or 0)<=0 then
+self:_ReleaseShoot()
+-- A single-shot weapon always receives a matching release, never a held request.
+local fighter=inner.FighterState
+local ok,err=pcall(fighter.Input,fighter,"StartShooting")
+pcall(fighter.Input,fighter,"FinishShooting")
+if not ok then warn("[Triggerbot] Fire input failed: "..tostring(err)) end
+local info=weapon.Info or {}
+local cooldown=tonumber(info.ShootCooldown) or 0.2
+if cooldown~=cooldown then cooldown=0.2 end
+local burst=math.max(1,tonumber(info.ShootBurst) or 1)
+local interval=math.max(0,tonumber(info.ShootBurstCooldown) or 0)
+self._semiWait=math.max(0.05,cooldown+(burst-1)*interval)
+if visual then
+self._mobileShootIndicator:SetFiring(ok,weapon)
+self._mobileShootIndicator:SetFiring(false,weapon)
+end
+elseif visual then
+self._mobileShootIndicator:SetFiring(false,weapon)
+end
 end
 -- Keep the shared world-include parameters unchanged; only Triggerbot adds NPC parts.
 index2._GetTriggerParams = function(self, settings)
@@ -49748,48 +50394,39 @@ return true
 end
 index2.Update = function(arg, arg2)
 local triggerbot = v115.Data.Triggerbot
-if not arg._active then
-arg:ResetFiringState()
-return
-end
+local dt = tonumber(arg2) or 1/60
+if dt ~= dt or dt < 0 then dt=1/60 end
+dt=math.min(dt,0.1)
+arg._semiWait = math.max(0,(arg._semiWait or 0)-dt)
+if not arg._active then arg:ResetFiringState() return end
 local inner = arg._playerContext.Inner
-if inner == nil then
-arg:ResetFiringState()
-return
-end
+if inner == nil then arg:ResetFiringState() return end
 local equipped = inner.ItemBehaviors:GetEquipped()
-if equipped == nil or equipped.__type ~= "Gun" or v120(equipped, triggerbot.ActivationConditions) then
-arg:ResetFiringState()
-return
+if equipped == nil or equipped.__type ~= "Gun" then arg:ResetFiringState() return end
+if arg._firingWeapon ~= equipped then arg:ResetFiringState(); arg._firingWeapon=equipped end
+if v120(equipped, triggerbot.ActivationConditions)
+or (triggerbot.SniperScopeCheck and K.IsSniperWeapon(equipped) and not equipped:IsFullyAiming())
+or (type(equipped.IsReloading)=="function" and equipped:IsReloading())
+or (type(equipped.GetAmmo)=="function" and (tonumber(equipped:GetAmmo()) or 0)<=0) then
+arg:ResetFiringState() return
 end
-if triggerbot.MobileShootButton then
-arg._mobileShootIndicator:TrackWeapon(equipped)
+if triggerbot.MobileShootButton then arg._mobileShootIndicator:TrackWeapon(equipped)
+else arg._mobileShootIndicator:SetActive(false) end
+local onTarget = arg:_CheckCrosshair(equipped, triggerbot)
+if onTarget then
+if arg._reactionElapsed == nil then arg._reactionElapsed = 0
+else arg._reactionElapsed += dt end
+else arg._reactionElapsed = nil end
+local ready = onTarget and arg._reactionElapsed ~= nil and arg._reactionElapsed >= triggerbot.ReactionTime
+local wantFire = ready
+if K.IsContinuousWeapon(equipped) then
+if ready then arg._releaseRemaining = triggerbot.ReleaseTime
+else arg._releaseRemaining=math.max(0,arg._releaseRemaining-dt);wantFire=arg._releaseRemaining>0 end
 else
-arg._mobileShootIndicator:SetActive(false)
+-- Release Delay never turns single-shot weapons into held automatic input.
+arg._releaseRemaining = 0
 end
-local v124 = arg:_CheckCrosshair(equipped, triggerbot)
-if v124 then
-if arg._reactionElapsed == nil then
-arg._reactionElapsed = 0
-else
-arg._reactionElapsed = arg._reactionElapsed + arg2
-end
-else
-arg._reactionElapsed = nil
-end
-if v124 and arg._reactionElapsed ~= nil and arg._reactionElapsed >= triggerbot.ReactionTime then
-arg._releaseRemaining = triggerbot.ReleaseTime
-inner.FighterState:Input("StartShooting")
-if triggerbot.MobileShootButton then arg._mobileShootIndicator:SetFiring(true, equipped) end
-return
-end
-arg._releaseRemaining = math.max(0, arg._releaseRemaining - arg2)
-if arg._releaseRemaining > v86[186] then
-inner.FighterState:Input("StartShooting")
-if triggerbot.MobileShootButton then arg._mobileShootIndicator:SetFiring(true, equipped) end
-else
-if triggerbot.MobileShootButton then arg._mobileShootIndicator:SetFiring(false, equipped) end
-end
+arg:_DriveFire(inner,equipped,wantFire,dt,triggerbot.MobileShootButton)
 end
 return index2
 end
@@ -53420,7 +54057,7 @@ return h6.c
 end
 end
 do
-local function fn35() tbl17 .aF(); tbl17 .aE();local I,W,N,P,a= tbl17 .dX(), tbl17 .h5(), tbl17 .h6(), tbl17 .h3(), tbl17 .a7();local function l(e,c)N(e,"Enable Aimbot",{"Always","Toggle","Hold"},{"Aimbot"},true);local N,E=c.Options,c.Labels;e:AddMultiDropdown({Label="Activation Rules",Options=P(N),Default=I(a(N)),Config={"Aimbot","ActivationConditions"},Labels=E});e:AddSlider({Label="Reaction Delay (s)",Min=0,Max=2,Step=0.01,Config={"Aimbot","ReactionTime"}});e:AddSlider({Label="Switch Delay (s)",Min=0,Max=2,Step=0.01,Config={"Aimbot","SwitchDelay"}});c={"Lock","Linear","Spring","EaseIn","EaseOut"};table.insert(c,3,"AI");table.insert(c,"Smoothlock");table.insert(c,"Deathlock");table.insert(c,"Shakylock");E=e:AddDropdown({Label="Aim Mode",Options=c,Labels={EaseIn="Ease In",EaseOut="Ease Out"},Config={"Aimbot","Mode","Type"}});e:AddGroup({Source=E,Option="Linear"}):AddSlider({Label="Linear Speed",Min=0.01,Max=1,Step=0.01,Config={"Aimbot","Mode","Speed"}});e:AddGroup({Source=E,Option="EaseIn"}):AddSlider({Label="Ease In Speed",Min=0.01,Max=1,Step=0.01,Config={"Aimbot","Mode","Speed"}});e:AddGroup({Source=E,Option="EaseOut"}):AddSlider({Label="Ease Out Speed",Min=0.01,Max=1,Step=0.01,Config={"Aimbot","Mode","Speed"}});e:AddGroup({Source=E,Option="AI"}):AddSlider({Label="AI Speed",Min=0.01,Max=1,Step=0.01,Config={"Aimbot","Mode","Speed"}});e:AddGroup({Source=E,Option="Spring"}):AddSlider({Label="Spring Speed",Min=0.01,Max=1,Step=0.01,Config={"Aimbot","Mode","Speed"}});do local g=e:AddGroup({Source=E,Option="Smoothlock"});g:AddSlider({Label="Smoothlock Speed",Min=0.01,Max=1,Step=0.01,Config={"Aimbot","Mode","Speed"}});local okG,errG=pcall(function()g:AddSlider({Label="Smoothlock Stickiness (%)",Min=0,Max=100,Step=1,Config={"Aimbot","Mode","Stickiness"}});end);if not okG then warn("[Smoothlock] stickiness slider failed: "..tostring(errG));end;end;do local g=e:AddGroup({Source=E,Option="Shakylock"});g:AddSlider({Label="Shaky Speed",Min=0.01,Max=1,Step=0.01,Config={"Aimbot","Mode","Speed"}});local okS,errS=pcall(function()g:AddSlider({Label="Shake Amount (px)",Min=0,Max=40,Step=0.5,Config={"Aimbot","Mode","Shake"}});end);if not okS then warn("[Shakylock] shake slider failed: "..tostring(errS));end;end;e:AddToggle({Label="Attack Monsters",Height=24,Tooltip="Also aim at the tower monsters (Aimbot and Silent Aim both).",Config={"Aimbot","TargetMonsters"}});end;local function I(N)local P=N:AddToggle({Label="Enable Target Lock",Config={"Aimbot","TargetLock","Enabled"}});local a=N:AddKeybind({Row=P.Row,Modes={"Tap"},Default={Key="None",Mode="Tap"},InKeybindList=true,ListLabel="Target Lock",ConfigMap={Key={"Aimbot","TargetLock","Bind"},ShowInList={"Aimbot","TargetLock","BindShowInList"},Invisible={"Aimbot","TargetLock","BindInvisible"}}});a:SetFeatureEnabled(P.Value==true);P:Connect(P.ValueChanged,function(e)a:SetFeatureEnabled(e==true);end);N:AddGroup({Source=P}):AddDropdown({Label="Lock Mode",Options={"ToggleLock","AutoLock","ManualOnly"},Labels={ToggleLock="Toggle Lock",AutoLock="Auto Lock",ManualOnly="Manual Only"},Config={"Aimbot","TargetLock","Mode"}});end;return function(N,P)local a,e=N:AddSection({Title="Activation",Side="left"}),N:AddSection({Title="Target Lock",Side="right"});if P.PinHint~=nil then a:AddLabel({Label=P.PinHint});end;l(a,P.ActivationConditions);I(e);return W(N,"Aimbot",P);end;end
+local function fn35() tbl17 .aF(); tbl17 .aE();local I,W,N,P,a= tbl17 .dX(), tbl17 .h5(), tbl17 .h6(), tbl17 .h3(), tbl17 .a7();local function l(e,c)N(e,"Enable Aimbot",{"Always","Toggle","Hold"},{"Aimbot"},true);e:AddToggle({Label="Shoot Hold",Tooltip="While enabled, aim only while holding the native shoot control, mouse fire, or controller trigger. Enable Aimbot first; no extra keybind is required.",Config={"Aimbot","ShootHold"}});local N,E=c.Options,c.Labels;e:AddMultiDropdown({Label="Activation Rules",Options=P(N),Default=I(a(N)),Config={"Aimbot","ActivationConditions"},Labels=E});e:AddSlider({Label="Reaction Delay (s)",Min=0,Max=2,Step=0.01,Config={"Aimbot","ReactionTime"}});e:AddSlider({Label="Switch Delay (s)",Min=0,Max=2,Step=0.01,Config={"Aimbot","SwitchDelay"}});c={"Lock","Linear","Spring","EaseIn","EaseOut","LegitLock"};table.insert(c,3,"AI");table.insert(c,"Smoothlock");table.insert(c,"Deathlock");table.insert(c,"Shakylock");E=e:AddDropdown({Label="Aim Mode",Options=c,Labels={EaseIn="Ease In",EaseOut="Ease Out",LegitLock="Legit Lock"},Config={"Aimbot","Mode","Type"}});e:AddGroup({Source=E,Option="Linear"}):AddSlider({Label="Linear Speed",Min=0.01,Max=1,Step=0.01,Config={"Aimbot","Mode","Speed"}});e:AddGroup({Source=E,Option="LegitLock"}):AddSlider({Label="Legit Lock Speed",Min=0.01,Max=1,Step=0.01,Config={"Aimbot","Mode","LegitSpeed"}});e:AddGroup({Source=E,Option="EaseIn"}):AddSlider({Label="Ease In Speed",Min=0.01,Max=1,Step=0.01,Config={"Aimbot","Mode","Speed"}});e:AddGroup({Source=E,Option="EaseOut"}):AddSlider({Label="Ease Out Speed",Min=0.01,Max=1,Step=0.01,Config={"Aimbot","Mode","Speed"}});e:AddGroup({Source=E,Option="AI"}):AddSlider({Label="AI Speed",Min=0.01,Max=1,Step=0.01,Config={"Aimbot","Mode","Speed"}});e:AddGroup({Source=E,Option="Spring"}):AddSlider({Label="Spring Speed",Min=0.01,Max=1,Step=0.01,Config={"Aimbot","Mode","Speed"}});do local g=e:AddGroup({Source=E,Option="Smoothlock"});g:AddSlider({Label="Smoothlock Speed",Min=0.01,Max=1,Step=0.01,Config={"Aimbot","Mode","Speed"}});local okG,errG=pcall(function()g:AddSlider({Label="Smoothlock Stickiness (%)",Min=0,Max=100,Step=1,Config={"Aimbot","Mode","Stickiness"}});end);if not okG then warn("[Smoothlock] stickiness slider failed: "..tostring(errG));end;end;do local g=e:AddGroup({Source=E,Option="Shakylock"});g:AddSlider({Label="Shaky Speed",Min=0.01,Max=1,Step=0.01,Config={"Aimbot","Mode","Speed"}});local okS,errS=pcall(function()g:AddSlider({Label="Shake Amount (px)",Min=0,Max=40,Step=0.5,Config={"Aimbot","Mode","Shake"}});end);if not okS then warn("[Shakylock] shake slider failed: "..tostring(errS));end;end;e:AddToggle({Label="Attack Monsters",Height=24,Tooltip="Also aim at the tower monsters (Aimbot and Silent Aim both).",Config={"Aimbot","TargetMonsters"}});end;local function I(N)local P=N:AddToggle({Label="Enable Target Lock",Config={"Aimbot","TargetLock","Enabled"}});local a=N:AddKeybind({Row=P.Row,Modes={"Tap"},Default={Key="None",Mode="Tap"},InKeybindList=true,ListLabel="Target Lock",ConfigMap={Key={"Aimbot","TargetLock","Bind"},ShowInList={"Aimbot","TargetLock","BindShowInList"},Invisible={"Aimbot","TargetLock","BindInvisible"}}});a:SetFeatureEnabled(P.Value==true);P:Connect(P.ValueChanged,function(e)a:SetFeatureEnabled(e==true);end);N:AddGroup({Source=P}):AddDropdown({Label="Lock Mode",Options={"ToggleLock","AutoLock","ManualOnly"},Labels={ToggleLock="Toggle Lock",AutoLock="Auto Lock",ManualOnly="Manual Only"},Config={"Aimbot","TargetLock","Mode"}});end;return function(N,P)local a,e=N:AddSection({Title="Activation",Side="left"}),N:AddSection({Title="Target Lock",Side="right"});if P.PinHint~=nil then a:AddLabel({Label=P.PinHint});end;l(a,P.ActivationConditions);I(e);return W(N,"Aimbot",P);end;end
 tbl17.h7 = function()
 local h7 = tbl17.cache.h7
 if not h7 then
@@ -53454,7 +54091,7 @@ return h9.c
 end
 end
 do
-local function fn35() tbl17 .aF(); tbl17 .aE();local I,W,N,P,a= tbl17 .dX(), tbl17 .h2(), tbl17 .h6(), tbl17 .h3(), tbl17 .a7();return function(l,e)local c,E=e.ActivationConditions,e.TargetConditions;local p,T,t,x,S=c.Options,c.Labels,E.Options,E.Labels,l:AddSection({Title="Triggerbot",Side="left"});if e.PinHint~=nil then S:AddLabel({Label=e.PinHint});end;N(S,"Enable Triggerbot",{"Always","Toggle","Hold"},{"Triggerbot"},true);S:AddToggle({Label="Mobile shoot button",Tooltip="Blue held visual for continuous fire; 0.5-second feedback per single shot.",Config={"Triggerbot","MobileShootButton"}});S:AddButton({Label="Select shoot button",Tooltip="If automatic detection misses the button, press this then tap the game's shoot button once.",OnClick=function() local indicator=K.MobileShootIndicator.Current;if indicator then indicator:BeginPick();end;end});S:AddToggle({Label="Attack Monsters",Tooltip="Also fire when the crosshair is on a valid tower monster/NPC. Independent of Aimbot.",Config={"Triggerbot","TargetMonsters"}});S:AddMultiDropdown({Label="Activation Rules",Options=P(p),Default=I(a(p)),Labels=T,Config={"Triggerbot","ActivationConditions"}});S:AddMultiDropdown({Label="Target Filters",Options=P(t),Default=I(a(t)),Labels=x,Config={"Triggerbot","TargetConditions"}});S:AddSlider({Label="Reaction Delay (s)",Min=0,Max=2,Step=0.01,Config={"Triggerbot","ReactionTime"}});S:AddSlider({Label="Release Delay (s)",Min=0,Max=2,Step=0.01,Config={"Triggerbot","ReleaseTime"}});return(W(S,"Triggerbot",e.TargetHitboxes));end;end
+local function fn35() tbl17 .aF(); tbl17 .aE();local I,W,N,P,a= tbl17 .dX(), tbl17 .h2(), tbl17 .h6(), tbl17 .h3(), tbl17 .a7();return function(l,e)local c,E=e.ActivationConditions,e.TargetConditions;local p,T,t,x,S=c.Options,c.Labels,E.Options,E.Labels,l:AddSection({Title="Triggerbot",Side="left"});if e.PinHint~=nil then S:AddLabel({Label=e.PinHint});end;N(S,"Enable Triggerbot",{"Always","Toggle","Hold"},{"Triggerbot"},true);S:AddToggle({Label="Sniper Scope Check",Tooltip="Triggerbot fires sniper weapons only when fully scoped. Does not require handguns or other weapons to scope.",Config={"Triggerbot","SniperScopeCheck"}});S:AddToggle({Label="Mobile shoot button",Tooltip="Continuous fire stays blue; single-shot weapons show a short press followed by at least 0.2 seconds released.",Config={"Triggerbot","MobileShootButton"}});S:AddButton({Label="Select shoot button",Tooltip="If automatic detection misses the button, press this then tap the game's shoot button once.",OnClick=function() local indicator=K.MobileShootIndicator.Current;if indicator then indicator:BeginPick();end;end});S:AddToggle({Label="Attack Monsters",Tooltip="Also fire when the crosshair is on a valid tower monster/NPC. Independent of Aimbot.",Config={"Triggerbot","TargetMonsters"}});S:AddMultiDropdown({Label="Activation Rules",Options=P(p),Default=I(a(p)),Labels=T,Config={"Triggerbot","ActivationConditions"}});S:AddMultiDropdown({Label="Target Filters",Options=P(t),Default=I(a(t)),Labels=x,Config={"Triggerbot","TargetConditions"}});S:AddSlider({Label="Reaction Delay (s)",Min=0,Max=2,Step=0.01,Config={"Triggerbot","ReactionTime"}});S:AddSlider({Label="Release Delay (s)",Min=0,Max=2,Step=0.01,Config={"Triggerbot","ReleaseTime"}});return(W(S,"Triggerbot",e.TargetHitboxes));end;end
 tbl17.ia = function()
 local ia = tbl17.cache.ia
 if not ia then
@@ -53490,7 +54127,7 @@ return ic.c
 end
 end
 do
-local function fn35() tbl17 .aE();local function l(I,W,N,P,a,e)I:AddGroup({Source=I:AddToggle({Label=W,Config={"ItemModifiers",P,"Enabled"}})}):AddSlider({Label=N,Min=a,Max=e,Config={"ItemModifiers",P,"Percentage"}});end;return function(I)local W,N,P,a=I:AddSection({Title="Aim & Fire",Side="left"}),I:AddSection({Title="Cooldowns",Side="left"}),I:AddSection({Title="Melee",Side="right"}),I:AddSection({Title="Grenades",Side="right"});l(W,"Reduce Recoil","Recoil Reduction (%)","Recoil",0,100);W:AddToggle({Label="Remove Spread",Config={"ItemModifiers","NoSpread"}});W:AddToggle({Label="Automatic Fire",Config={"ItemModifiers","AutomaticWeapon"}});l(W,"Aim Speed Override","Aim Speed (%)","AimSpeed",50,500);l(N,"Fire Cooldown Override","Percentage","FireCooldown",0,100);l(N,"Aim Cooldown Override","Percentage","AimCooldown",1,100);l(N,"Melee Cooldown Override","Percentage","MeleeCooldown",0,100);l(N,"Dash Cooldown Override","Percentage","DashCooldown",0,100);P:AddToggle({Label="Always Backstab",Config={"ItemModifiers","AlwaysBackstab"}});P:AddGroup({Source=P:AddToggle({Label="Counter Stab",Config={"ItemModifiers","CounterStab","Enabled"}})}):AddSlider({Label="Range",Min=1,Max=20,Config={"ItemModifiers","CounterStab","Range"}});P:AddGroup({Source=P:AddToggle({Label="Extend Melee Range",Config={"ItemModifiers","ExtendMeleeRange","Enabled"}})}):AddSlider({Label="Range",Min=5,Max=20,Config={"ItemModifiers","ExtendMeleeRange","Range"}});N=a:AddGroup({Source=a:AddToggle({Label="Fuse Override",Config={"ItemModifiers","GrenadeFuse","Enabled"}})});N:AddDropdown({Label="Explode On",Options={"Impact","Throw"},Config={"ItemModifiers","GrenadeFuse","ExplodeOn"}});N:AddToggle({Label="Remove Fuse",Config={"ItemModifiers","GrenadeFuse","RemoveFuse"}});end;end
+local function fn35() tbl17 .aE();local function l(I,W,N,P,a,e)I:AddGroup({Source=I:AddToggle({Label=W,Config={"ItemModifiers",P,"Enabled"}})}):AddSlider({Label=N,Min=a,Max=e,Config={"ItemModifiers",P,"Percentage"}});end;return function(I)local W,N,P,a=I:AddSection({Title="Aim & Fire",Side="left"}),I:AddSection({Title="Cooldowns",Side="left"}),I:AddSection({Title="Melee",Side="right"}),I:AddSection({Title="Grenades",Side="right"});l(W,"Reduce Recoil","Recoil Reduction (%)","Recoil",0,100);W:AddToggle({Label="Remove Spread",Config={"ItemModifiers","NoSpread"}});W:AddToggle({Label="Automatic Fire",Config={"ItemModifiers","AutomaticWeapon"}});l(W,"Aim Speed Override","Aim Speed (%)","AimSpeed",50,500);N:AddToggle({Label="Fast Reload",Tooltip="After primary or secondary ammo refills, switch to melee and back to the gun that reloaded. Skips the remaining reload animation only when permitted; does not skip the server reload timer.",Config={"ItemModifiers","FastReload"}});l(N,"Fire Cooldown Override","Percentage","FireCooldown",0,100);l(N,"Aim Cooldown Override","Percentage","AimCooldown",1,100);l(N,"Melee Cooldown Override","Percentage","MeleeCooldown",0,100);l(N,"Dash Cooldown Override","Percentage","DashCooldown",0,100);P:AddToggle({Label="Always Backstab",Config={"ItemModifiers","AlwaysBackstab"}});P:AddGroup({Source=P:AddToggle({Label="Counter Stab",Config={"ItemModifiers","CounterStab","Enabled"}})}):AddSlider({Label="Range",Min=1,Max=20,Config={"ItemModifiers","CounterStab","Range"}});P:AddGroup({Source=P:AddToggle({Label="Extend Melee Range",Config={"ItemModifiers","ExtendMeleeRange","Enabled"}})}):AddSlider({Label="Range",Min=5,Max=20,Config={"ItemModifiers","ExtendMeleeRange","Range"}});N=a:AddGroup({Source=a:AddToggle({Label="Fuse Override",Config={"ItemModifiers","GrenadeFuse","Enabled"}})});N:AddDropdown({Label="Explode On",Options={"Impact","Throw"},Config={"ItemModifiers","GrenadeFuse","ExplodeOn"}});N:AddToggle({Label="Remove Fuse",Config={"ItemModifiers","GrenadeFuse","RemoveFuse"}});end;end
 tbl17.id = function()
 local id = tbl17.cache.id
 if not id then
@@ -54695,7 +55332,9 @@ do
 tbl17.GothTex = function(grid)
 local Players = game:GetService("Players")
 local LP = Players.LocalPlayer
-local state = { on = false, token = 0, orig = setmetatable({}, { __mode = "k" }), added = {}, conn = nil }
+local state = { on = false, token = 0, orig = setmetatable({}, { __mode = "k" }), added = {}, conn = nil, pending = {}, pendingSet = {} }
+local textureModes, resetAllTextures
+local resettingTextures=false
 local left = grid:AddSection({ Title = "Texture Swapper", Side = "left" })
 local right = grid:AddSection({ Title = "Options", Side = "right" })
 local tEnable = left:AddToggle({ Label = "Enable Texture Swapper", Config = { "GothTex", "Enabled" } })
@@ -54725,30 +55364,63 @@ if not t then t = {}; state.orig[inst] = t end
 if t[prop] == nil then t[prop] = { inst[prop] } end
 end
 local function setProp(inst, prop, v)
+if inst[prop] == v then return end
 remember(inst, prop)
 inst[prop] = v
 end
+local modelProtection=setmetatable({}, {__mode="k"})
+local function invalidateProtection()table.clear(modelProtection)end
+local function protectionChanged(inst)
+if inst:IsA("Humanoid") or inst:IsA("AnimationController") then invalidateProtection() end
+end
+local function isProtectedTexture(inst)
+local camera=workspace.CurrentCamera
+if camera and (inst==camera or inst:IsDescendantOf(camera)) then return true end
+if LP.Character and (inst==LP.Character or inst:IsDescendantOf(LP.Character)) then return true end
+local p=inst
+while p and p~=workspace do
+local name=string.lower(tostring(p.Name or "")):gsub("[%s_%-]","")
+if p:IsA("Camera") or p:IsA("Tool") or p:IsA("Accessory")
+or name:find("viewmodel",1,true) or name=="arms" or name=="hands" or name=="weapons" or name=="weapon" or name=="droppeditems" or name=="characters" or name=="avatars" or name=="replicas" then return true end
+if p:IsA("Model") then
+local protected=modelProtection[p]
+if protected==nil then
+protected=not not (Players:GetPlayerFromCharacter(p) or p:FindFirstChildOfClass("Humanoid") or p:FindFirstChildOfClass("AnimationController"))
+modelProtection[p]=protected
+end
+if protected then return true end
+end
+local ok,group=pcall(function()return p:GetAttribute("WrapGroup")end)
+if ok and group~=nil then return true end
+p=p.Parent
+end
+return false
+end
 local function inTarget(inst, target)
+if target=="Map" then return not isProtectedTexture(inst) end
 local cam = workspace.CurrentCamera
 local inCam = cam ~= nil and inst:IsDescendantOf(cam)
 local isChar, mine = false, false
 local p = inst.Parent
 while p and p ~= workspace do
-if p:IsA("Model") and p:FindFirstChildOfClass("Humanoid") then
-isChar = true
-mine = (p == LP.Character)
-break
+if p:IsA("Model") and (Players:GetPlayerFromCharacter(p) or p:FindFirstChildOfClass("Humanoid")) then
+isChar=true;mine=(p==LP.Character);break
 end
-p = p.Parent
+p=p.Parent
 end
 if mine then return false end
 if target == "Weapons / Viewmodel" then return inCam end
 if target == "Other Players" then return isChar and not inCam end
-if target == "Map" then return (not inCam) and (not isChar) end
+if target == "Map" then return not isProtectedTexture(inst) end
 return true
 end
+local function textureCandidate(inst)
+return inst.Name ~= "GothTex" and (inst:IsA("BasePart") or inst:IsA("Decal") or inst:IsA("Texture")
+or inst:IsA("SurfaceAppearance") or inst:IsA("SpecialMesh"))
+end
 local function applyTo(inst)
-if state.orig == nil then return end
+if state.orig == nil or not textureCandidate(inst) then return end
+if not inst:IsDescendantOf(workspace) then return end
 local target = val(dTarget, "Map")
 if not inTarget(inst, target) then return end
 local c = content()
@@ -54781,8 +55453,14 @@ end
 end
 end
 end
+local function cancelTextureWorker()
+state.token += 1
+if state.worker then pcall(task.cancel,state.worker);state.worker=nil end
+state.scan=nil
+state.pending={};state.pendingSet={}
+end
 local function restore()
-state.token = state.token + 1
+cancelTextureWorker()
 for inst, props in pairs(state.orig) do
 for prop, box in pairs(props) do
 pcall(function() inst[prop] = box[1] end)
@@ -54792,35 +55470,78 @@ state.orig = setmetatable({}, { __mode = "k" })
 for _, d in ipairs(state.added) do pcall(function() d:Destroy() end) end
 state.added = {}
 end
-local function applyAll()
-state.token = state.token + 1
-local my = state.token
-task.spawn(function()
-local list = workspace:GetDescendants()
-for i, inst in ipairs(list) do
-if state.token ~= my or not state.on then return end
-pcall(applyTo, inst)
-if i % 250 == 0 then task.wait() end
+-- One cancellable worker handles both initial traversal and streamed instances.
+-- Never allocate the whole workspace or spawn one coroutine per descendant.
+local function startTextureWorker()
+if state.worker or not state.on then return end
+local my=state.token
+state.worker=task.defer(function()
+local slice,operations=os.clock(),0
+local function checkpoint()
+operations+=1
+if operations>=2048 or os.clock()-slice>=0.001 then
+operations=0;task.wait();slice=os.clock()
 end
+end
+while state.on and state.token==my do
+local stack=state.scan
+if stack and #stack>0 then
+local inst=table.remove(stack)
+if inst==workspace or inst:IsDescendantOf(workspace) then
+-- Get children before edits can add six plain-part textures.
+local children=inst:GetChildren()
+pcall(applyTo,inst)
+for _,child in ipairs(children) do table.insert(stack,child) end
+end
+else
+state.scan=nil
+local pending=state.pending
+state.pending={};state.pendingSet={}
+if #pending==0 then break end
+for _,inst in ipairs(pending) do
+if not state.on or state.token~=my then return end
+pcall(applyTo,inst)
+checkpoint()
+end
+end
+checkpoint()
+end
+if state.token==my then state.worker=nil end
 end)
+end
+local function applyAll()
+cancelTextureWorker()
+invalidateProtection()
+state.scan={workspace}
+startTextureWorker()
 end
 local function turnOn()
+-- Custom texture edits and presets are mutually exclusive; never snapshot one over another.
+if textureModes then
+textureModes:Reset(true)
+pcall(function()tbl17.bG():Set({"GothTex","Mode"},"")end)
+end
 state.on = true
 if state.conn then state.conn:Disconnect() end
+if state.removeConn then state.removeConn:Disconnect() end
+state.removeConn=workspace.DescendantRemoving:Connect(protectionChanged)
 state.conn = workspace.DescendantAdded:Connect(function(inst)
-task.defer(function()
-if state.on then pcall(applyTo, inst) end
-end)
+protectionChanged(inst)
+if not state.on or not textureCandidate(inst) or state.pendingSet[inst] then return end
+if val(dTarget,"Map")=="Map" and isProtectedTexture(inst) then return end
+state.pendingSet[inst]=true;table.insert(state.pending,inst)
+startTextureWorker()
 end)
 applyAll()
 end
 local function turnOff()
 state.on = false
 if state.conn then state.conn:Disconnect(); state.conn = nil end
+if state.removeConn then state.removeConn:Disconnect();state.removeConn=nil end
 restore()
 end
 tEnable:OnChanged(function(v)
-if v then turnOn() else turnOff() end
+if v and not state.on then turnOn() elseif not v and state.on then turnOff() end
 end)
 left:AddButton({ Label = "Apply Now", OnClick = function()
 if not state.on then return end
@@ -54828,9 +55549,8 @@ restore()
 state.on = true
 applyAll()
 end })
-left:AddButton({ Label = "Restore Originals", OnClick = function()
-turnOff()
-pcall(function() tEnable:Set(false) end)
+left:AddButton({ Label = "Reset To Original Textures", OnClick = function()
+if resetAllTextures then resetAllTextures() else turnOff();pcall(function()tEnable:Set(false)end) end
 end })
 local function __skyFetch(url)
 local req = (syn and syn.request) or http_request or request
@@ -55008,128 +55728,61 @@ skySec:AddButton({ Label = "Restore Sky", OnClick = function()
 skyOff()
 pcall(function() sEnable:Set(false) end)
 end })
-local BLUR_RULES = {
-{ name = "Blurry Arena", ids = { "7658055825" }, url = "https://raw.githubusercontent.com/FleaNafo/Rivals-Replacements/refs/heads/main/7658055825.png" },
-}
-local blur = { on = false, token = 0, conn = nil, orig = setmetatable({}, { __mode = "k" }), assets = {} }
-local bEnable, blurOn, blurOff
-local okB, errB = pcall(function()
-local blurSec = grid:AddSection({ Title = "Blurry Textures", Side = "right" })
-bEnable = blurSec:AddToggle({ Label = "Enable Blurry Textures", Config = { "GothTex", "Blur" } })
-local blurProps = {
-Decal = { "Texture" }, Texture = { "Texture" },
-SurfaceAppearance = { "ColorMap", "NormalMap", "MetalnessMap", "RoughnessMap" },
-MeshPart = { "TextureID" }, SpecialMesh = { "TextureId" },
-}
-local function replacementFor(v)
-if type(v) ~= "string" or v == "" then return nil end
-for _, rule in ipairs(BLUR_RULES) do
-local asset = blur.assets[rule]
-if asset then
-for _, id in ipairs(rule.ids) do
-if v:match("%f[%d]" .. id .. "%f[%D]") then return asset end
-end
-end
-end
-return nil
-end
-local function applyBlurTo(inst)
-local list = blurProps[inst.ClassName]
-if not list then return end
-for _, prop in ipairs(list) do
-local ok, cur = pcall(function() return inst[prop] end)
-if ok then
-local asset = replacementFor(cur)
-if asset then
-local t = blur.orig[inst]
-if not t then t = {}; blur.orig[inst] = t end
-if t[prop] == nil then t[prop] = { cur } end
-pcall(function() inst[prop] = asset end)
-end
-end
-end
-end
-blurOff = function()
-blur.on = false
-blur.token = blur.token + 1
-local my = blur.token
-if blur.conn then blur.conn:Disconnect(); blur.conn = nil end
-local orig = blur.orig
-local assetMap = {}
-for rule, asset in pairs(blur.assets) do assetMap[asset] = "rbxassetid://" .. rule.ids[1] end
-blur.orig = setmetatable({}, { __mode = "k" })
-blur.assets = {}
-for inst, t in pairs(orig) do
-for prop, box in pairs(t) do
-pcall(function() inst[prop] = box[1] end)
-end
-end
-task.spawn(function()
-for _ = 1, 2 do
-if blur.token ~= my then return end
-local list = workspace:GetDescendants()
-for i, inst in ipairs(list) do
-if blur.token ~= my then return end
-local props = blurProps[inst.ClassName]
-if props then
-for _, prop in ipairs(props) do
-local ok, cur = pcall(function() return inst[prop] end)
-if ok and assetMap[cur] then
-pcall(function() inst[prop] = assetMap[cur] end)
-end
-end
-end
-if i % 250 == 0 then task.wait() end
-end
-task.wait(0.5)
-end
-end)
-end
-blurOn = function()
-if blur.on then return end
-blur.on = true
-blur.token = blur.token + 1
-local my = blur.token
-task.spawn(function()
-local anyOk = false
-for _, rule in ipairs(BLUR_RULES) do
-local ok, res = pcall(__skyUrlToAsset, rule.url)
-if ok then
-blur.assets[rule] = res
-anyOk = true
+local presetSection = grid:AddSection({Title="Map Texture Mode",Side="right"})
+local modeControl = presetSection:AddDropdown({Label="Texture Mode",Options={"Blurry Textures","Dark Textures","No Textures","FPS Booster"},Config={"GothTex","Mode"}})
+presetSection:AddLabel({Label="Map only; avatars and weapon wraps stay unchanged. No Textures uses the FPS Booster surfaces but leaves effects on. Use Reset To Original Textures to restore."})
+local config=tbl17.bG()
+textureModes = K.TextureModes.new(workspace,function()return true end,function()
+return __skyUrlToAsset("https://raw.githubusercontent.com/FleaNafo/Rivals-Replacements/refs/heads/main/7658055825.png")
+end, Lighting,isProtectedTexture,invalidateProtection)
+local allowedModes={["Blurry Textures"]=true,["Dark Textures"]=true,["No Textures"]=true,["FPS Booster"]=true}
+local function setMode(value)
+if K.destroyed or resettingTextures then return end
+if type(value)=="table" then value=value[1] end
+if allowedModes[value] then
+if state.on or next(state.orig)~=nil then turnOff() end
+pcall(function()tEnable:Set(false,true)end)
+if config.Data.GothTex.Enabled then config:Set({"GothTex","Enabled"},false) end
+textureModes:SetMode(value)
 else
-warn("[Blurry Textures] " .. rule.name .. ": " .. tostring(res))
+textureModes:SetMode("Normal") -- internal reset state, never a selectable mode
 end
 end
-if blur.token ~= my or not blur.on then return end
-if not anyOk then
-blur.on = false
-return
+resetAllTextures=function()
+resettingTextures=true
+-- Stop both controllers before restoring either, so neither can recolor the reset.
+state.on=false;state.token+=1
+if state.conn then state.conn:Disconnect();state.conn=nil end
+if state.removeConn then state.removeConn:Disconnect();state.removeConn=nil end
+textureModes:Reset(true)
+restore()
+config:Set({"GothTex","Mode"},"")
+config:Set({"GothTex","Blur"},false)
+config:Set({"GothTex","Enabled"},false)
+pcall(function()modeControl:Set(nil,true);tEnable:Set(false,true)end)
+resettingTextures=false
 end
-blur.conn = workspace.DescendantAdded:Connect(function(inst)
-task.defer(function()
-if blur.on then pcall(applyBlurTo, inst) end
-end)
-end)
-K.track(blur.conn)
-local list = workspace:GetDescendants()
-for i, inst in ipairs(list) do
-if blur.token ~= my or not blur.on then return end
-pcall(applyBlurTo, inst)
-if i % 250 == 0 then task.wait() end
+modeControl:OnChanged(setMode)
+-- OnChanged is user-only: config reloads silently update controls. Observe the store too.
+K.track(config:GetPropertyChangedSignal({"GothTex","Mode"}):Connect(function()setMode(config.Data.GothTex.Mode)end))
+K.track(config:GetPropertyChangedSignal({"GothTex","Enabled"}):Connect(function(enabled)
+if resettingTextures or K.destroyed then return end
+if enabled and not state.on then turnOn() elseif not enabled and state.on then turnOff() end
+end))
+local function syncLoadedTextures()
+if K.destroyed or resettingTextures then return end
+local settings=config.Data.GothTex
+local mode=settings.Mode
+if not allowedModes[mode] and settings.Blur then
+mode="Blurry Textures";config:Set({"GothTex","Mode"},mode);config:Set({"GothTex","Blur"},false)
 end
-end)
+if allowedModes[mode] then setMode(mode)
+elseif settings.Enabled then turnOn()
+else setMode(nil);turnOff() end
 end
-K.onUnload(blurOff)
-bEnable:OnChanged(function(v)
-if v then blurOn() else blurOff() end
-end)
-end)
-if not okB then warn("[Blurry Textures] menu build failed: " .. tostring(errB)) end
-task.delay(2, function()
-if val(tEnable, false) == true and not state.on then pcall(turnOn) end
-if bEnable and blurOn and val(bEnable, false) == true and not blur.on then pcall(blurOn) end
-end)
+K.track(config.Reloaded:Connect(function()task.defer(syncLoadedTextures)end))
+K.onUnload(function()textureModes:Destroy();turnOff();skyOff()end)
+task.defer(syncLoadedTextures)
 end
 local function fn35() tbl17 .aE(); tbl17 .hN();local I,W,N,P= tbl17 .i1(), tbl17 .i8(), tbl17 .jd(),{World="rbxassetid://125685532120024",Lighting="rbxassetid://139232691165198",PostProcessing="rbxassetid://139684165362622",SkyWeather="rbxassetid://140109651313859"};return function(l,a)local e=a:AddTab({Label="World",Icon=P.World,Description="Lighting, post-processing, sky, and ambient sound."});pcall(function() tbl17.GothTex(e:AddTab({Label="Textures",Icon=P.World,Description="Fleasion-style texture and material swapper."}):Grid({Columns=2})) end);I((e:AddTab({Label="Lighting",Icon=P.Lighting,Description="Override time, exposure, shadows, ambient light, fog, and atmosphere."}):Grid({Columns=2})));W((e:AddTab({Label="Post Processing",Icon=P.PostProcessing,Description="Tune tone, focus, motion, and light effects."}):Grid({Columns=2})));N(l,e:AddTab({Label="Sky & Weather",Icon=P.SkyWeather,Description="Choose a skybox, ambient sound, weather, and lightning."}):Grid({Columns=2}),a);end;end
 tbl17.je = function()
@@ -63759,6 +64412,7 @@ local v197 = v147:Add(v124.new(v190, decoratorFactory))
 local v198 = v147:Add(v148.new(v190, playerTags))
 K.HackerDetector = v198
 local v199 = v147:Add(v164.new(v190))
+K.CombatQoLInst = v147:Add(K.CombatQoL.new(v199, tbl17.bG()))
 v185(storeProfiles, v147, v199)
 local v200 = v147:Add(v138.new(v190, v199))
 local v201 = v147:Add(v183.new(v199, v200))
@@ -63961,6 +64615,7 @@ if v227 then
 timed("v227", v227.Update, v227, arg2)
 end
 timed("underground", applyUnderground, arg2)
+if K.CombatQoLInst then timed("Combat QoL", K.CombatQoLInst.Update, K.CombatQoLInst) end
 timed("Triggerbot", v228.Update, v228, arg2)
 timed("SilentAim(v219)", v219.Update, v219, arg2)
 timed("v232", v232.Update, v232)
@@ -64334,7 +64989,7 @@ current = current.Parent
 end
 return table.concat(parts, "/")
 end
-local function mapTree(top)
+local function mapTree(top, checkpoint)
 local map = {}
 local function walk(parent, prefix)
 local seen = {}
@@ -64345,6 +65000,7 @@ seen[name] = ordinal
 local path = prefix .. name .. "#" .. ordinal
 map[path] = child
 walk(child, path .. "/")
+if checkpoint then checkpoint() end
 end
 end
 walk(top, "")
@@ -64410,15 +65066,16 @@ entry.done = true
 end)
 return entry
 end
-local function prefetch(value)
+local function prefetch(value, checkpoint)
 if type(value) ~= "table" then
 return
 end
 for key, item in value do
+if checkpoint then checkpoint() end
 if key == "MeshId" and type(item) == "string" and item ~= "" then
 fetchMesh(item)
 else
-prefetch(item)
+prefetch(item, checkpoint)
 end
 end
 end
@@ -64436,8 +65093,9 @@ end
 return Instance.new("MeshPart")
 end
 local expected = nil
-local function applyProps(inst, props, byPath, top, pending)
+local function applyProps(inst, props, byPath, top, pending, checkpoint)
 for key, value in props do
+if checkpoint then checkpoint() end
 if not HANDLED[key] then
 pcall(function()
 inst[key] = decode(inst, key, value)
@@ -64492,9 +65150,10 @@ end
 end
 end
 end
-local function applyAttributes(inst, attributes)
+local function applyAttributes(inst, attributes, checkpoint)
 for key, value in attributes do
 inst:SetAttribute(key, value)
+if checkpoint then checkpoint() end
 end
 end
 local function swapMesh(old, meshId)
@@ -64514,7 +65173,7 @@ new.Parent = old.Parent
 old:Destroy()
 return new
 end
-local function createNode(node, parent, byPath, top, pending)
+local function createNode(node, parent, byPath, top, pending, checkpoint)
 local inst
 if node.c == "MeshPart" then
 inst = newMeshPart(node.p and node.p.MeshId)
@@ -64523,38 +65182,48 @@ inst = Instance.new(node.c)
 end
 inst.Name = node.n
 if node.p then
-applyProps(inst, node.p, byPath, top, pending)
+applyProps(inst, node.p, byPath, top, pending, checkpoint)
 end
 if node.a then
-applyAttributes(inst, node.a)
+applyAttributes(inst, node.a, checkpoint)
 end
 inst.Parent = parent
 for _, child in node.k or {} do
-createNode(child, inst, byPath, top, pending)
+createNode(child, inst, byPath, top, pending, checkpoint)
 end
+if checkpoint then checkpoint() end
 return inst
 end
 local function findModel(root, name)
 return MD3.LYLookThrough(root, name)
 end
 function Builder.Build(name, data, root)
+local slice,operations=os.clock(),0
+local function checkpoint()
+operations+=1
+if operations>=512 or os.clock()-slice>=0.001 then
+operations=0;task.wait();slice=os.clock()
+end
+end
 local source = findModel(root, data.src)
 if not source then
 return nil, "source model missing: " .. tostring(data.src)
 end
-prefetch(data)
+prefetch(data, checkpoint)
 local model = source:Clone()
 model.Name = name
 model:SetAttribute("__LYBuild", MD3.LYBuildVersion)
 expected = {}
-local byPath = mapTree(model)
+local byPath = mapTree(model, checkpoint)
 for _, path in data.del do
+checkpoint()
 local inst = byPath[path]
 if inst then
 inst:Destroy()
 end
 end
 for _, entry in data.set do
+checkpoint()
 local inst = byPath[entry.path]
 if inst then
 local p = entry.p
@@ -64563,22 +65232,24 @@ inst = swapMesh(inst, p.MeshId)
 byPath[entry.path] = inst
 end
 if p then
-applyProps(inst, p, byPath, model, nil)
+applyProps(inst, p, byPath, model, nil, checkpoint)
 end
 if entry.a then
-applyAttributes(inst, entry.a)
+applyAttributes(inst, entry.a, checkpoint)
 end
 end
 end
 local pending = {}
 for _, entry in data.add do
+checkpoint()
 local parent = entry.parent == "" and model or byPath[entry.parent]
 if parent then
-createNode(entry.node, parent, byPath, model, pending)
+createNode(entry.node, parent, byPath, model, pending, checkpoint)
 end
 end
-local finalMap = mapTree(model)
+local finalMap = mapTree(model, checkpoint)
 for _, item in pending do
+checkpoint()
 local target = finalMap[item[3]]
 if target then
 pcall(function()
@@ -64614,6 +65285,7 @@ end
 local checks = expected
 expected = nil
 for _, check in checks do
+checkpoint()
 if string.match(check[1].MeshId, "%d+") ~= string.match(check[2], "%d+") then
 model:Destroy()
 return nil, "mesh " .. check[2] .. " could not be applied (MeshId stayed '" .. tostring(check[1].MeshId) .. "')"
@@ -64986,44 +65658,49 @@ signal:Fire()
 end)
 end
 end
+local uiRefreshPending=false
 MD3.RefreshUI = function()
+if uiRefreshPending or K.destroyed then return end
+uiRefreshPending=true
+task.defer(function()
+uiRefreshPending=false
+if K.destroyed then return end
 fireDataChanged("WeaponInventory")
 fireDataChanged("WeaponData")
+end)
 end
 local lastRefresh = {}
-local buildBusy = false
 local buildQueued, buildFailures, buildRetryAt = {}, {}, {}
+local buildQueue,buildHead,buildTail,buildWorker={},1,0,nil
 MD3.Build = function(name)
-if buildQueued[name] or os.clock() < (buildRetryAt[name] or 0) then
-return
-end
-buildQueued[name] = true
-task.spawn(function()
-while buildBusy do
-task.wait(0.1)
-end
-buildBusy = true
-local okBuild, built = pcall(MD3.LYEnsureSkin, name)
-buildBusy = false
-buildQueued[name] = nil
+if K.destroyed or buildQueued[name] or os.clock() < (buildRetryAt[name] or 0) then return end
+buildQueued[name]=true
+buildTail+=1;buildQueue[buildTail]=name
+if buildWorker then return end
+buildWorker=task.defer(function()
+while buildHead<=buildTail and not K.destroyed do
+local current=buildQueue[buildHead];buildQueue[buildHead]=nil;buildHead+=1
+local okBuild,built=pcall(MD3.LYEnsureSkin,current)
+buildQueued[current]=nil
 if not okBuild then
-warn("[Kicia LY] build " .. tostring(name) .. " errored: " .. tostring(built))
-built = false
+warn("[Kicia LY] build "..tostring(current).." errored: "..tostring(built));built=false
 end
 if built then
-buildFailures[name] = nil
-buildRetryAt[name] = nil
-if tick() - (lastRefresh[name] or 0) > 3 then
-lastRefresh[name] = tick()
-MD3.RefreshUI()
+buildFailures[current]=nil;buildRetryAt[current]=nil
+if tick()-(lastRefresh[current] or 0)>3 then
+lastRefresh[current]=tick();MD3.RefreshUI()
 end
 else
-local failures = (buildFailures[name] or 0) + 1
-local delay = math.min(60, 5 * 2 ^ (failures - 1))
-buildFailures[name] = failures
-buildRetryAt[name] = os.clock() + delay
-warn(string.format("[Kicia LY] build %s not done (attempt %d), next try in %d s", tostring(name), failures, delay))
+local failures=(buildFailures[current] or 0)+1
+local delay=math.min(60,5*2^(failures-1))
+buildFailures[current]=failures;buildRetryAt[current]=os.clock()+delay
+warn(string.format("[Kicia LY] build %s not done (attempt %d), next try in %d s",tostring(current),failures,delay))
 end
+-- Keep back-to-back skin builds out of a single equip/animation frame.
+if buildHead<=buildTail then task.wait() end
+end
+buildQueue={};buildHead=1;buildTail=0;buildWorker=nil
+if K.destroyed then table.clear(buildQueued) end
 end)
 end
 MD3.RefreshHotbar = function(weapon)
